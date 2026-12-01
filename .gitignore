@@ -1,0 +1,13 @@
+# Local and private artifacts excluded from public repository
+_preservation/
+**/node_modules/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+*.log
+*.rar
+*.zip
+*.bak
+screenshots-private/

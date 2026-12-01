@@ -1,0 +1,16 @@
+{
+  "name": "quotetrace-forge",
+  "version": "1.0.0",
+  "description": "QuoteTrace Forge – traceable business quotation engine",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node tests/run-tests.js",
+    "test:harness": "node --test tests/decimal.test.js tests/catalog.test.js tests/parser.test.js tests/engine.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": ["quotation", "business", "traceability", "kiroween"],
+  "license": "MIT"
+}
