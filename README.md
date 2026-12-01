@@ -2,6 +2,8 @@
 
 **Kiroween 2026 — Frankenstein Category**
 
+**[▶ Open the live demo](https://quotetrace-forge-kiroween.onrender.com/)** · No account or API key required · Click **Guided Demo (Error → Fix)** to see the approval blocker, human correction, evidence trail and audited quotation.
+
 > Transform messy customer requests into reliable, traceable, human-approved business quotations.
 
 ---
