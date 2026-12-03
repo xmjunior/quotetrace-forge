@@ -7,13 +7,18 @@ import { store } from './store.js';
 import { parseRequest } from './parser.js';
 import {
   calculateQuote,
-  approveQuote,
   rejectQuote,
   APPROVAL_STATES,
 } from './engine.js';
 import { formatCurrency } from './decimal.js';
-import { validateProduct } from './catalog.js';
+import { validateProduct, isUnverifiedImportProvenance } from './catalog.js';
+import { mountImporter } from './csv-importer.js';
 import { printQuote, buildQuoteHTML, downloadQuoteHTML } from './pdf.js';
+import { buildReviewDraft, reviewMatchesQuote, validateReviewDraft, summarizeReview } from './review-gate.js';
+import { approveWithFullRequestReview } from './strict-approval.js';
+import { assessApprovalCoverageRisk } from './coverage-certificate.js';
+import { hasBoundApprovedEvidence, requireVerifiedExport } from './export-guard.js';
+import { createConfirmedQuantityRevision } from './request-corrections.js';
 
 // ─── Demo Scenarios ───────────────────────────────────────────────────────────
 
@@ -148,6 +153,7 @@ function renderNav(state) {
 function viewRequest(state) {
   const q = state.currentQuote;
   const isApproved = q?.approvalState === APPROVAL_STATES.APPROVED;
+  const reviewAvailable = q && q.canApprove && !pendingCoverageRisks(q).length;
   const linesHTML = q ? renderLineItemsEditable(q, isApproved) : '';
 
   return `
@@ -210,6 +216,14 @@ function viewRequest(state) {
         </div>
         ${isApproved ? renderImmutableBar(q) : ''}
         ${renderIssues(q, !isApproved)}
+        ${renderRequestReconciliation(q)}
+        ${q.correctionLedger ? `<div class="issues-box warning" id="correction-ledger-banner">
+          <strong>Customer clarification recorded (${q.correctionLedger.corrections.length})</strong>
+          <p class="text-sm">The original wording is preserved in the independently verifiable evidence.
+          These confirmation references were entered by the operator and are not independently authenticated.</p>
+          ${q.correctionLedger.corrections.map(x=>`<div class="text-xs">${escHtml(x.productId)}: ${escHtml(x.oldText.trim())}
+           → ${x.quantity} · reference ${escHtml(x.reference)}</div>`).join('')}
+        </div>` : ''}
         <div class="table-wrap">
           <table class="data-table" id="lines-table">
             <thead><tr>
@@ -223,8 +237,8 @@ function viewRequest(state) {
         </div>
         ${!isApproved && state.showAddLine ? renderInlineAddLine(state.catalog) : ''}
         <div class="flex gap-1 mt-2" style="flex-wrap:wrap;">
-          <button class="btn ${q.canApprove ? 'btn-primary' : 'btn-secondary'}" id="btn-go-review">
-            ${q.canApprove ? '→ Go to Review & Approval' : '→ Inspect Approval Gate (Blocked)'}
+          <button class="btn ${reviewAvailable ? 'btn-primary' : 'btn-secondary'}" id="btn-go-review">
+            ${reviewAvailable ? '→ Go to Review & Approval' : '→ Inspect Approval Gate (Blocked)'}
           </button>
           ${!isApproved ? `<button class="btn btn-secondary" id="btn-add-line">${state.showAddLine ? '✕ Cancel Add' : '+ Add Product'}</button>` : ''}
         </div>
@@ -281,15 +295,20 @@ function renderInlineAddLine(catalog) {
   </div>`;
 }
 
+function totalsWithheld(q) {
+  return q.currency === 'MIXED' || q.grandTotal == null || q.lines.some(line => line.error || line.total == null);
+}
+
 function renderSummaryCard(q) {
-  const isMixed = q.currency === 'MIXED' || q.grandTotal == null;
+  const isMixed = totalsWithheld(q);
+  const reviewAvailable = q.canApprove && !pendingCoverageRisks(q).length;
   return `
   <div class="card mb-2">
     <div class="card-title mb-2">Quote Summary</div>
     ${isMixed ? `
       <div class="issues-box error mb-2" style="padding:12px;">
         <div class="issues-box-title" style="color:var(--danger);margin-bottom:4px;">💱 Totals Withheld</div>
-        <div class="text-xs">Resolve currency mismatches or invalid lines before totals can be summed.</div>
+        <div class="text-xs">Totals are withheld until currency and all line prices are valid and verified. Any displayed line arithmetic is provisional.</div>
       </div>` : `
       <div class="totals-box">
         <div class="totals-row"><span>Subtotal (${escHtml(q.currency)})</span><span>${formatCurrency(q.subtotal, q.currency)}</span></div>
@@ -304,10 +323,10 @@ function renderSummaryCard(q) {
       ${q.auditHash ? `<strong>Audit Seal:</strong> <span class="audit-code">${escHtml(q.auditHash)}</span>` : ''}
     </div>
     <div class="mt-2">
-      <button class="btn ${q.canApprove ? 'btn-primary' : 'btn-secondary'} w-full" style="justify-content:center;" data-view="review" id="btn-summary-review">
+      <button class="btn ${reviewAvailable ? 'btn-primary' : 'btn-secondary'} w-full" style="justify-content:center;" data-view="review" id="btn-summary-review">
         ${q.approvalState === APPROVAL_STATES.APPROVED
           ? '📄 View Approved Quote →'
-          : q.canApprove
+          : reviewAvailable
           ? '→ Go to Review & Approval'
           : '🚫 Inspect Approval Gate (Blocked)'}
       </button>
@@ -363,16 +382,23 @@ function renderLineItemsEditable(quote, isApproved) {
           value="${Number.isFinite(line.quantity) ? line.quantity : ''}" min="1" max="99999"
           ${isApproved ? 'disabled' : ''}
           style="width:82px;padding:5px 8px;text-align:right;">
-        ${isAmbiguous && !isApproved ? `<div><button class="confirm-qty-btn" data-line="${i}" title="Confirm this exact quantity">✓ Confirm ${line.quantity}</button></div>` : ''}
+        ${isAmbiguous && !isApproved ? `<div style="display:grid;gap:4px;margin-top:6px;min-width:160px;">
+          <input type="text" class="customer-confirm-ref" data-line="${i}" maxlength="160"
+            aria-label="Customer confirmation reference for ${escHtml(line.productId)}"
+            placeholder="Customer email/call reference" style="min-width:170px;padding:5px;" />
+          <button type="button" class="confirm-qty-btn" data-line="${i}"
+            title="Record customer clarification and reparse original request">✓ Record confirmed qty</button>
+          <small class="text-muted">Replaces only ambiguous words. Source history is retained in the evidence; confirmation is not authenticated.</small>
+        </div>` : ''}
       </td>
       <td class="num">${line.unitPrice != null ? formatCurrency(line.unitPrice, line.currency ?? 'USD') : '<span style="color:var(--danger);font-weight:700;">MISSING</span>'}</td>
       <td class="num">${line.subtotal != null ? formatCurrency(line.subtotal, line.currency ?? 'USD') : '—'}</td>
       <td class="num">${line.taxRate != null ? (line.taxRate * 100).toFixed(1) + '%' : '—'}</td>
       <td class="num" style="font-weight:700;">
-        ${line.total != null ? formatCurrency(line.total, line.currency ?? 'USD') : '<span style="color:var(--danger)">ERROR</span>'}
+        ${line.error ? '<span style="color:var(--danger)">WITHHELD</span>' : line.total != null ? formatCurrency(line.total, line.currency ?? 'USD') : '<span style="color:var(--danger)">ERROR</span>'}
       </td>
       <td>
-        <span class="conf-${line.confidence ?? 'high'} text-xs font-bold">${escHtml(line.confidence ?? 'high')}</span>
+        ${line.error ? `<span class="text-xs font-bold" style="color:var(--danger);">${/imported catalog price/i.test(line.error) ? 'UNVERIFIED PRICE' : 'INVALID LINE'}</span>` : `<span class="conf-${line.confidence ?? 'high'} text-xs font-bold">${escHtml(line.confidence ?? 'high')}</span>`}
         ${line.quantityAmbiguous
           ? `<div class="text-xs" style="color:var(--warning);font-weight:600;">ambiguous "${escHtml(line.ambiguousPhrase ?? '')}"</div>`
           : line.quantityInferred
@@ -414,13 +440,14 @@ function viewCatalog(state) {
   return `
   <div class="card-header" style="margin-bottom:20px;">
     <div>
-      <h2 style="font-size:1.3rem;color:var(--neutral-800);">Verified Product Catalog</h2>
-      <div class="text-sm text-muted mt-1">All unit prices carry named supplier sources and verification dates. Inline edits recalculate unapproved quotes immediately.</div>
+      <h2 style="font-size:1.3rem;color:var(--neutral-800);">Product Catalog &amp; Supplier Evidence</h2>
+      <div class="text-sm text-muted mt-1">Default supplier references are demonstration data. Imported rows are unverified and cannot authorize quotes. Inline edits recalculate unapproved quotes.</div>
     </div>
-    <button class="btn btn-secondary" id="btn-reset-catalog">↺ Reset Catalog Defaults</button>
+    <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-secondary" id="btn-import-csv">⬆ Import CSV</button><button class="btn btn-secondary" id="btn-reset-catalog">↺ Reset Catalog Defaults</button></div>
   </div>
+  <div id="csv-importer-root"></div>
   <div class="catalog-grid" id="catalog-grid">
-    ${items.map((p, i) => renderCatalogCard(p, i, currencyOptions)).join('')}
+    ${items.map((p, i) => renderCatalogCard(p, i, [...new Set([...currencyOptions, p.currency])].filter(c=>/^[A-Z]{3}$/.test(c)))).join('')}
   </div>`;
 }
 
@@ -462,7 +489,8 @@ function renderCatalogCard(p, i, currencyOptions) {
     </div>
     <div class="catalog-item-meta">Per ${escHtml(p.unit)} · ${escHtml(p.currency)}</div>
     <div class="catalog-source">
-      📌 ${escHtml(p.source)} <span class="text-xs text-muted">· ${escHtml(p.lastVerified)}</span>
+      📌 ${escHtml(p.source)}
+      ${isUnverifiedImportProvenance(p) ? `<div class="text-xs font-bold" style="color:var(--danger);">UNVERIFIED CSV IMPORT${p.importedAt ? ` · Imported ${escHtml(String(p.importedAt).slice(0,10))}` : ''}</div>${p.claimedLastVerified ? `<div class="text-xs text-muted">Claimed date (unverified): ${escHtml(p.claimedLastVerified)}</div>` : ''}` : `<span class="text-xs text-muted">${p.lastVerified ? ` · ${escHtml(p.lastVerified)}` : ''}</span>`}
     </div>
     ${hasErr ? `<div class="issues-box error mt-1" style="padding:8px 10px;margin-bottom:0;"><ul style="margin:0;">${errors.map((e) => `<li>${escHtml(e)}</li>`).join('')}</ul></div>` : ''}
   </div>`;
@@ -476,7 +504,7 @@ function viewReview(state) {
     return `<div class="card"><div class="empty-state"><div class="empty-state-icon">📋</div><h3>No quote to review</h3><p>Go back to the Request tab and parse a customer request first.</p><button class="btn btn-primary mt-2" data-view="request" id="btn-back-request">← Back to Request</button></div></div>`;
   }
 
-  const isMixed = q.currency === 'MIXED' || q.grandTotal == null;
+  const isMixed = totalsWithheld(q);
 
   return `
   <div class="two-col">
@@ -514,7 +542,7 @@ function viewReview(state) {
                 <td class="num">${line.unitPrice != null ? formatCurrency(line.unitPrice, line.currency ?? 'USD') : '<span style="color:var(--danger)">MISSING</span>'}</td>
                 <td class="num">${line.subtotal != null ? formatCurrency(line.subtotal, line.currency ?? 'USD') : '—'}</td>
                 <td class="num">${line.taxRate != null ? (line.taxRate * 100).toFixed(1) + '%' : '—'}</td>
-                <td class="num" style="font-weight:700;">${line.total != null ? formatCurrency(line.total, line.currency ?? 'USD') : '<span style="color:var(--danger)">ERROR</span>'}</td>
+                <td class="num" style="font-weight:700;">${line.error ? '<span style="color:var(--danger)">WITHHELD</span>' : line.total != null ? formatCurrency(line.total, line.currency ?? 'USD') : '<span style="color:var(--danger)">ERROR</span>'}</td>
                 <td>
                   ${(line.trace?.length ?? 0) > 0 ? `
                   <button class="btn btn-ghost btn-sm trace-btn" data-line="${i}">🔍 View</button>
@@ -539,7 +567,7 @@ function viewReview(state) {
       ${isMixed ? `
       <div class="issues-box error mb-2">
         <div class="issues-box-title" style="color:var(--danger);">💱 Totals Withheld</div>
-        <div class="text-xs">Fix mismatched currencies or invalid line items to compute verified totals.</div>
+        <div class="text-xs">Totals are withheld until currency and all line prices are valid and verified. Line arithmetic is provisional.</div>
       </div>` : `
       <div class="totals-box mb-2">
         <div class="card-title mb-2">Totals (${escHtml(q.currency)})</div>
@@ -548,12 +576,115 @@ function viewReview(state) {
         <div class="totals-row grand"><span>Grand Total</span><span>${formatCurrency(q.grandTotal, q.currency)}</span></div>
       </div>`}
 
-      ${renderApprovalPanel(q)}
+      ${q.approvalState === APPROVAL_STATES.PENDING ? renderFullTextReview(state) : ''}
+      ${renderApprovalPanel(q,state)}
     </div>
   </div>`;
 }
 
-function renderApprovalPanel(q) {
+function renderFullTextReview(state) {
+  const q=state.currentQuote;
+  if(!q?.requestText) return '<div class="issues-box error">Original source text is missing; approval is not available.</div>';
+  if(q.requestText!==state.requestText || (q.customer??'')!==(state.customerName??''))
+    return '<div class="issues-box error">Request/customer changed after calculation. Return to Request and press Parse & Calculate before reviewing.</div>';
+  let draft;
+  try {
+    draft=state.reviewDraft && reviewMatchesQuote(q,state.reviewDraft,state.requestText,state.customerName)
+      ? state.reviewDraft : buildReviewDraft(q);
+  } catch(e) {
+    return `<div class="issues-box error">Full-text review unavailable: ${escHtml(e.message)}</div>`;
+  }
+  const stats=summarizeReview(draft);
+  return `<section class="card mb-2" aria-label="Full original request review" id="full-review-panel"
+        style="border:2px solid var(--brand-600);">
+    <div class="card-title">🛡 Independent Full-Text Review</div>
+    <p class="text-sm text-muted mt-1 mb-2">Every character of the original request is shown below.
+      You must explicitly mark each segment as INCLUDED, EXCLUDED, or CONTEXT. No automatic interpretation is trusted as complete.
+      Unknown products and contradictory requests require manual resolution; do not label commercial instructions as context.
+      A billed SKU and exact quantity must also match the original customer text. If the customer changes a quantity,
+      first update the original request and press Parse &amp; Calculate again; selecting a different number here cannot override it.</p>
+    <p class="text-sm mb-2"><strong>${stats.unreviewed} of ${stats.total} segments remain unreviewed.</strong>
+      This is human accountability, not proof that the reviewer interpreted the language correctly.</p>
+    <div class="review-segments" style="max-height:480px;overflow:auto;display:grid;gap:8px;">
+      ${draft.decisions.map((d,i) => {
+        const options=[['','— Choose a disposition —'],['INCLUDED','INCLUDED — billed item'],['EXCLUDED','EXCLUDED — no charge'],['CONTEXT','CONTEXT — non-billable text']];
+        return `<div class="review-row" data-review-index="${i}"
+                style="padding:10px;border:1px solid var(--neutral-200);border-radius:8px;">
+          <div class="text-xs text-muted">Source segment ${i+1} / ${draft.decisions.length} · characters ${d.start}–${d.end}${d.kind==='MENTION'?' · product mention':''}</div>
+          <div class="text-sm" style="white-space:pre-wrap;overflow-wrap:anywhere;padding:5px 0;font-weight:600;">${escHtml(d.text)}</div>
+          <div class="flex gap-1" style="flex-wrap:wrap;">
+            <select class="review-status" data-review-index="${i}" aria-label="Review disposition for segment ${i+1}">
+              ${options.map(([v,label])=>`<option value="${v}" ${d.status===v?'selected':''}>${escHtml(label)}</option>`).join('')}
+            </select>
+            ${d.status==='INCLUDED'?`
+              <select class="review-product" data-review-index="${i}" aria-label="Billed product for segment ${i+1}">
+                <option value="">— Select quoted product —</option>
+                ${q.lines.map(l=>`<option value="${escHtml(l.productId)}" ${d.productId===l.productId?'selected':''}>
+                  ${escHtml(l.productId)} · ${escHtml(l.productName)} · ${l.quantity}</option>`).join('')}
+              </select>
+              <input type="number" min="1" step="1" class="review-quantity" data-review-index="${i}"
+                aria-label="Quantity for segment ${i+1}" placeholder="Exact quantity"
+                value="${d.quantity??''}" style="max-width:125px;" />`:''}
+            ${d.status==='CONTEXT'||d.status==='EXCLUDED'?`
+              <input type="text" class="review-reason" data-review-index="${i}"
+                aria-label="Disposition reason for segment ${i+1}"
+                placeholder="Why is this text not billable?"
+                value="${escHtml(d.reason??'')}" style="min-width:180px;flex:1;"/>`:''}
+          </div>
+        </div>`;
+      }).join('')}
+    </div>
+    ${q.canApprove && !pendingCoverageRisks(q).length ? `
+    <div class="field" style="text-align:left;">
+      <label for="approver-name">Approver Full Name</label>
+      <input type="text" id="approver-name" placeholder="e.g. Sarah Johnson" value="${escHtml(draft.reviewer??'')}" style="width:100%;" aria-describedby="review-name-help review-name-notice">
+      <p id="review-name-help" class="text-sm text-muted mt-1">Enter your name before confirming the full source review. Changing the name requires a new confirmation to preserve reviewer accountability.</p>
+      <p id="review-name-notice" class="text-sm mt-1" role="status" aria-live="polite"></p>
+    </div>
+    ` : ''}
+    <label class="text-sm mt-2" style="display:flex;gap:10px;align-items:flex-start;">
+      <input type="checkbox" id="review-full-confirm" ${draft.reviewedEntireRequest?'checked':''}/>
+      I personally reviewed every source segment, including numbers, product qualifiers, changes and exclusions.
+      I accept responsibility for the classifications and exact billed items.
+    </label>
+  </section>`;
+}
+
+function approvedEvidenceAvailable(state) {
+  return hasBoundApprovedEvidence(state);
+}
+
+function downloadProofText(contents, filename, contentType='text/plain') {
+  const blob=new Blob([contents],{type:contentType});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');a.href=url;a.download=filename;document.body.appendChild(a);
+  a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1200);
+}
+
+// Use the same source-coverage predicate as the authoritative approval engine.
+// This is a preflight only; it cannot certify approval or replace full review.
+function pendingCoverageRisks(q) {
+  if (q?.approvalState !== APPROVAL_STATES.PENDING) return [];
+  try { return assessApprovalCoverageRisk(q); }
+  catch (_) { return ['Independent source coverage could not be checked']; }
+}
+
+function reviewHeading(state) {
+  const q=state.currentQuote;
+  try {
+    validateReviewDraft(q,state.reviewDraft,state.requestText,state.customerName);
+    return 'Manual Review Submitted';
+  } catch (_) { return 'Manual Review Required'; }
+}
+
+function syncReviewHeading() {
+  const title=document.getElementById('review-readiness-title');
+  if (title) title.textContent=reviewHeading(store.state);
+  const checkbox=document.getElementById('review-full-confirm');
+  if (checkbox) checkbox.checked=Boolean(store.state.reviewDraft?.reviewedEntireRequest);
+}
+
+function renderApprovalPanel(q,state) {
   if (q.approvalState === APPROVAL_STATES.APPROVED) {
     return `
     <div class="approval-panel approved">
@@ -578,6 +709,21 @@ function renderApprovalPanel(q) {
       <button class="btn btn-secondary" id="btn-revise">← Revise Quote</button>
     </div>`;
   }
+  if(q.requestText!==state.requestText || (q.customer??'')!==(state.customerName??'')) {
+    return `<div class="approval-panel blocked">
+      <div class="approval-icon">🚫</div><div class="approval-title">Request Is Stale</div>
+      <div class="approval-desc">Original input changed. Reparse before reviewing or approving.</div>
+      <button class="btn btn-primary" data-view="request">← Reparse Current Request</button>
+    </div>`;
+  }
+  const coverageRisks=pendingCoverageRisks(q);
+  if (coverageRisks.length) {
+    return `<div class="approval-panel blocked">
+      <div class="approval-icon">🚫</div><div class="approval-title">Source Coverage Blocked</div>
+      <div class="approval-desc">The independent source gate found unresolved commercial requirements. Revise or clarify the original request before approval.</div>
+      <button class="btn btn-primary" data-view="request">← Clarify &amp; Reparse Request</button>
+    </div>`;
+  }
   if (!q.canApprove) {
     return `
     <div class="approval-panel blocked">
@@ -593,12 +739,8 @@ function renderApprovalPanel(q) {
   return `
   <div class="approval-panel can-approve card">
     <div class="approval-icon">👤</div>
-    <div class="approval-title">Ready for Approval</div>
-    <div class="approval-desc">Zero errors detected. Every price is catalog-sourced and calculated in exact base-10 cents.</div>
-    <div class="field" style="text-align:left;">
-      <label for="approver-name">Approver Full Name</label>
-      <input type="text" id="approver-name" placeholder="e.g. Sarah Johnson" style="width:100%;">
-    </div>
+    <div class="approval-title" id="review-readiness-title" aria-live="polite">${reviewHeading(state)}</div>
+    <div class="approval-desc">Preliminary checks found no known blocking error. Approval still requires full source review and an independent final gate. Demo suppliers are illustrative, not independently verified.</div>
     <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
       <button class="btn btn-success btn-lg" id="btn-approve">✅ Approve Quotation</button>
       <button class="btn btn-danger" id="btn-reject">Reject</button>
@@ -634,7 +776,12 @@ function viewPreview(state) {
       <button class="btn btn-secondary" data-view="review">← Back to Review</button>
       <button class="btn btn-secondary" id="btn-download-html">⬇ Download HTML</button>
       <button class="btn btn-primary" id="btn-print">🖨️ Print / Save PDF</button>
+      ${approvedEvidenceAvailable(state)?`
+        <button class="btn btn-secondary" id="btn-download-evidence">⬇ evidence.json</button>
+        <button class="btn btn-secondary" id="btn-download-digest">⬇ trusted-sha256.txt</button>
+      `:q.approvalState===APPROVAL_STATES.APPROVED?`<span class="text-xs" style="color:var(--danger)">Legacy approval: independent evidence missing; downloads blocked.</span>`:''}
       <button class="btn btn-secondary" id="btn-new-quote">+ New Quote</button>
+      ${approvedEvidenceAvailable(state)?'<p class="text-xs text-muted" style="flex-basis:100%;margin:0;">Store the trusted SHA-256 separately from the JSON. This is an integrity check, not a signature.</p>':''}
     </div>
   </div>
   <div class="card" style="padding:0;overflow:hidden;">
@@ -645,16 +792,40 @@ function viewPreview(state) {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
+/** Visible human review of every recognized, excluded or unresolved request. */
+function renderRequestReconciliation(q) {
+  const records = q.requestReconciliation ?? [];
+  if (!records.length) return '';
+  const labels = {
+    RECOGNIZED_INCLUDED: 'INCLUDED', EXCLUDED: 'EXCLUDED',
+    AMBIGUOUS: 'AMBIGUOUS', UNKNOWN: 'UNKNOWN', PENDING_CONFIRMATION: 'REVIEW NEEDED',
+  };
+  return `<div class="card mb-2" aria-label="Request reconciliation" style="border:1px solid var(--neutral-200);">
+    <div class="card-title mb-2">Request Reconciliation — Original Order Coverage</div>
+    <div class="text-xs text-muted mb-2">Every listed item has a disposition; unknown and missing items block approval.</div>
+    <ul style="list-style:none;padding:0;margin:0;display:grid;gap:5px;">
+      ${records.map(r => `<li class="text-xs" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+        <strong style="min-width:115px;color:${r.status === 'RECOGNIZED_INCLUDED' ? 'var(--success)' : r.status === 'EXCLUDED' ? 'var(--neutral-700)' : 'var(--danger)'};">${escHtml(labels[r.status] ?? r.status)}</strong>
+        <span>${escHtml(r.rawText)}${r.productId ? ` · ${escHtml(r.productId)}` : ''}</span>
+      </li>`).join('')}
+    </ul>
+  </div>`;
+}
+
 function renderIssues(q, allowQuickFixes = false) {
-  if (q.issues.length === 0) {
-    return `<div class="issues-box success mb-2">
-      <div class="issues-box-title" style="color:var(--success);margin-bottom:0;">✅ No issues detected — quote is valid and ready for approval</div>
+  const coverageRisks=pendingCoverageRisks(q);
+  if (q.issues.length === 0 && !coverageRisks.length) {
+    return `<div class="issues-box warning mb-2">
+      <div class="issues-box-title" style="margin-bottom:0;">${q.approvalState===APPROVAL_STATES.PENDING?'No preliminary calculation or source-coverage errors — full review and final approval checks remain required.':'No recorded calculation errors in this snapshot.'}</div>
     </div>`;
   }
   const errors = q.issues.filter((i) => i.severity === 'ERROR');
   const warnings = q.issues.filter((i) => i.severity === 'WARNING');
   const hasDuplicates = errors.some((e) => e.type === 'DUPLICATE');
-  let html = '';
+  let html = coverageRisks.length ? `<div class="issues-box error mb-2">
+    <div class="issues-box-title" style="color:var(--danger);">🚫 Source coverage blocked</div>
+    <ul>${coverageRisks.map(reason=>`<li>${escHtml(reason)}</li>`).join('')}</ul>
+  </div>` : '';
 
   if (errors.length) {
     html += `<div class="issues-box error mb-2">
@@ -751,7 +922,7 @@ function attachEventListeners(state) {
   on('btn-demo2', 'click', loadCleanDemo);
   on('btn-parse', 'click', parseAndCalculate);
   on('btn-clear-request', 'click', () => {
-    store.dispatch({ requestText: '', customerName: '', currentQuote: null, showAddLine: false });
+    store.dispatch({ requestText: '', customerName: '', currentQuote: null, showAddLine: false, reviewDraft:null, proofBundle:null });
     showToast('Cleared current request.', 'info');
   });
   on('btn-go-review', 'click', () => store.dispatch({ activeView: 'review', showAddLine: false }));
@@ -767,6 +938,8 @@ function attachEventListeners(state) {
       const scenario = GUARDRAIL_SCENARIOS[chip.dataset.scenario];
       if (!scenario) return;
       store.dispatch({
+        reviewDraft:null,proofBundle:null,
+        currentQuote:null,
         requestText: scenario.text,
         customerName: scenario.customer,
         showAddLine: false,
@@ -776,12 +949,14 @@ function attachEventListeners(state) {
     });
   });
 
-  // Quantity inputs (editing confirms the quantity!)
+  // Quantity inputs: ambiguous edits are NOT confirmations until source and reference are recorded.
   document.querySelectorAll('.qty-input').forEach((input) => {
     input.addEventListener('change', (e) => {
       const idx = parseInt(e.target.dataset.line, 10);
       const raw = e.target.value.trim();
       const qty = raw === '' ? NaN : Number(raw);
+      const current=store.state.currentQuote?.lines?.[idx];
+      if(current?.quantityAmbiguous||current?.quantityInferred)return; // wait for explicit customer reference
       updateLineQty(idx, qty);
     });
   });
@@ -819,6 +994,7 @@ function attachEventListeners(state) {
       if (found) {
         store.dispatch({
           currentQuote: JSON.parse(JSON.stringify(found)),
+          reviewDraft:null, proofBundle:store.state.historyProofs?.[id]??null,
           customerName: found.customer ?? '',
           requestText: found.requestText ?? '',
           activeView: found.approvalState === APPROVAL_STATES.APPROVED ? 'preview' : 'review',
@@ -865,6 +1041,73 @@ function attachEventListeners(state) {
     showToast('Catalog restored to verified defaults.', 'success');
   });
 
+  on('btn-import-csv','click',()=>{
+    const root=document.getElementById('csv-importer-root');
+    if(!root)return;
+    mountImporter(root,store.state.catalog,(updater)=>store.dispatch(state=>{
+      const next=updater(state);
+      const cur=state.currentQuote;
+      if(!cur||cur.approvalState===APPROVAL_STATES.APPROVED)return next;
+      const currentQuote=calculateQuote(cur.lines,next.catalog,{
+        quoteId:cur.quoteId,createdAt:cur.createdAt,customer:cur.customer,
+        requestText:cur.requestText,requestedCurrency:cur.requestedCurrency,correctionLedger:cur.correctionLedger,
+      });
+      return {...next,currentQuote,reviewDraft:null,proofBundle:null};
+    }),showToast,escHtml);
+  });
+
+  // Keep the name in the quote-bound draft so status re-rendering cannot lose it.
+  on('approver-name','input',e=>{
+    const state=store.state; const q=state.currentQuote;
+    if(!q || q.approvalState!==APPROVAL_STATES.PENDING)return;
+    const draft=reviewMatchesQuote(q,state.reviewDraft,state.requestText,state.customerName)?state.reviewDraft:buildReviewDraft(q);
+    if (draft.reviewer===e.target.value) return;
+    store.updateSilent({reviewDraft:{...draft,reviewer:e.target.value,reviewedEntireRequest:false}});
+    syncReviewHeading();
+    const notice=document.getElementById('review-name-notice');
+    if (notice && draft.reviewedEntireRequest) notice.textContent='Approver changed. Please confirm the full source review again before approving.';
+  });
+  // Full-source review is intentionally manual; status must be selected for each span.
+  document.querySelectorAll('.review-status').forEach(el=>el.addEventListener('change',e=>{
+    const q=store.state.currentQuote;
+    let draft=store.state.reviewDraft;
+    if(!reviewMatchesQuote(q,draft,store.state.requestText,store.state.customerName))draft=buildReviewDraft(q);
+    const idx=Number(e.target.dataset.reviewIndex);
+    const d={...draft.decisions[idx],status:e.target.value,productId:null,quantity:null,reason:''};
+    // Suggest a known matched line, but nothing is classified until the reviewer chooses INCLUDED.
+    if(d.status==='INCLUDED' && d.suggestedProduct){
+      const match=q.lines.find(l=>l.productId===d.suggestedProduct);
+      if(match){d.productId=match.productId;d.quantity=match.quantity;}
+    }
+    const decisions=[...draft.decisions];decisions[idx]=d;
+    store.updateSilent({reviewDraft:{...draft,reviewedEntireRequest:false,decisions}});
+    renderApp();
+  }));
+  document.querySelectorAll('.review-product, .review-quantity, .review-reason').forEach(el=>{
+    const evt=el.classList.contains('review-reason')?'input':'change';
+    el.addEventListener(evt,e=>{
+      const draft=store.state.reviewDraft;if(!draft)return;
+      const idx=Number(e.target.dataset.reviewIndex);const d={...draft.decisions[idx]};
+      if(el.classList.contains('review-product'))d.productId=e.target.value||null;
+      if(el.classList.contains('review-quantity')){
+        const x=e.target.value.trim();d.quantity=x===''?null:Number(x);
+      }
+      if(el.classList.contains('review-reason'))d.reason=e.target.value;
+      const decisions=[...draft.decisions];decisions[idx]=d;
+      store.updateSilent({reviewDraft:{...draft,decisions,reviewedEntireRequest:false}});
+      syncReviewHeading();
+    });
+  });
+  on('review-full-confirm','change',e=>{
+    let draft=store.state.reviewDraft;
+    const q=store.state.currentQuote;
+    if(!reviewMatchesQuote(q,draft,store.state.requestText,store.state.customerName))draft=buildReviewDraft(q);
+    store.updateSilent({reviewDraft:{...draft,reviewedEntireRequest:e.target.checked}});
+    syncReviewHeading();
+    const notice=document.getElementById('review-name-notice');
+    if (notice && e.target.checked) notice.textContent='';
+  });
+
   // Review view
   on('btn-approve', 'click', handleApprove);
   on('btn-reject', 'click', () => {
@@ -876,26 +1119,55 @@ function attachEventListeners(state) {
   on('btn-go-preview', 'click', () => store.dispatch({ activeView: 'preview' }));
 
   // Preview view
-  on('btn-print', 'click', () => {
-    const q = store.state.currentQuote;
-    const frame = document.getElementById('preview-frame');
-    if (!q) return;
-    const res = printQuote(q, frame);
-    if (!res.ok) {
-      showToast(res.reason, 'warning');
+  on('btn-print', 'click', async () => {
+    const q=store.state.currentQuote;
+    if(!q)return;
+    let safe=q;
+    if(q.approvalState===APPROVAL_STATES.APPROVED){
+      try {safe=(await requireVerifiedExport(store.state)).quote;}
+      catch(e){showToast(e.message,'error');return;}
     }
+    const frame=document.getElementById('preview-frame');
+    // Wait for the verified document's iframe load before printing; never print stale HTML.
+    const intended=buildQuoteHTML(safe);
+    const safePrint=()=>{
+      const res=printQuote(safe,frame);
+      if(!res.ok)showToast(res.reason,'warning');
+    };
+    if(frame && frame.srcdoc!==intended){
+      frame.addEventListener('load',safePrint,{once:true});
+      frame.srcdoc=intended;
+    }else safePrint();
   });
-  on('btn-download-html', 'click', () => {
-    const q = store.state.currentQuote;
-    if (!q) return;
-    downloadQuoteHTML(q);
-    showToast(`Downloaded ${q.quoteId}.html`, 'success');
+  on('btn-download-html', 'click', async () => {
+    const q=store.state.currentQuote;
+    if(!q)return;
+    let safe=q;
+    if(q.approvalState===APPROVAL_STATES.APPROVED){
+      try {safe=(await requireVerifiedExport(store.state)).quote;}
+      catch(e){showToast(e.message,'error');return;}
+    }
+    downloadQuoteHTML(safe);
+    showToast(`Downloaded ${safe.quoteId}.html`,'success');
+  });
+  on('btn-download-evidence','click',async()=>{
+    try {
+      const verified=await requireVerifiedExport(store.state);
+      downloadProofText(verified.evidence,`${verified.quote.quoteId}-evidence.json`,'application/json');
+    }catch(e){showToast(e.message,'error');}
+  });
+  on('btn-download-digest','click',async()=>{
+    try {
+      const verified=await requireVerifiedExport(store.state);
+      downloadProofText(verified.externalDigest,`${verified.quote.quoteId}-TRUSTED-SHA256.txt`);
+    }catch(e){showToast(e.message,'error');}
   });
   on('btn-new-quote', 'click', () => {
     const cur = store.state.currentQuote;
     if (cur) store.saveToHistory(cur);
     store.dispatch((s) => ({
       ...s,
+      reviewDraft:null,proofBundle:null,
       currentQuote: null,
       requestText: '',
       customerName: '',
@@ -908,18 +1180,30 @@ function attachEventListeners(state) {
   // Persist request text & customer name WITHOUT full DOM re-render (preserves cursor focus!)
   const reqText = document.getElementById('request-text');
   if (reqText) {
-    reqText.addEventListener('input', (e) => store.updateSilent({ requestText: e.target.value }));
+    reqText.addEventListener('input', (e) => store.updateSilent({ requestText: e.target.value, reviewDraft:null,
+      proofBundle:e.target.value===store.state.currentQuote?.requestText?store.state.proofBundle:null }));
   }
   const custName = document.getElementById('customer-name');
   if (custName) {
-    custName.addEventListener('input', (e) => store.updateSilent({ customerName: e.target.value }));
+    custName.addEventListener('input', (e) => store.updateSilent({ customerName: e.target.value, reviewDraft:null,
+      proofBundle:e.target.value===(store.state.currentQuote?.customer??'')?store.state.proofBundle:null }));
   }
 
-  // Render preview iframe synchronously via srcdoc (same-origin, print-safe, zero blob leak)
+  // Approved preview is initially blank until SHA-256 is recomputed.
   if (state.activeView === 'preview' && state.currentQuote) {
     const frame = document.getElementById('preview-frame');
     if (frame) {
-      frame.srcdoc = buildQuoteHTML(state.currentQuote);
+      if(state.currentQuote.approvalState!==APPROVAL_STATES.APPROVED){
+        frame.srcdoc=buildQuoteHTML(state.currentQuote);
+      }else{
+        frame.srcdoc='<!doctype html><title>Verifying proof</title><p>Verifying approved evidence...</p>';
+        requireVerifiedExport(state).then(({quote})=>{
+          if(document.getElementById('preview-frame')===frame)frame.srcdoc=buildQuoteHTML(quote);
+        }).catch(()=>{
+          if(document.getElementById('preview-frame')===frame)
+            frame.srcdoc='<!doctype html><title>Export blocked</title><p>Approved evidence does not match the document. Export blocked.</p>';
+        });
+      }
     }
   }
 }
@@ -928,16 +1212,20 @@ function attachEventListeners(state) {
 
 function loadGuidedDemo() {
   store.dispatch({
+    reviewDraft:null,proofBundle:null,
+    currentQuote:null,
     requestText: DEMO_GUIDED_REQUEST,
     customerName: DEMO_CUSTOMER,
     showAddLine: false,
   });
   parseAndCalculate();
-  showToast('Guided demo loaded: ambiguous "some boots" caught & blocking approval. Set qty to 25 to resolve.', 'warning');
+  showToast('Guided demo loaded: ambiguous "some boots" caught & blocking approval. Enter confirmed quantity 25 and a customer reference, then select Record confirmed qty.', 'warning');
 }
 
 function loadCleanDemo() {
   store.dispatch({
+    reviewDraft:null,proofBundle:null,
+    currentQuote:null,
     requestText: DEMO_CLEAN_REQUEST,
     customerName: DEMO_CUSTOMER,
     showAddLine: false,
@@ -956,19 +1244,33 @@ function parseAndCalculate() {
     return;
   }
 
+  const prior=state.currentQuote;
+  if(prior?.approvalState===APPROVAL_STATES.APPROVED) {
+    showToast('Approved quotation is immutable. Use Clone as Revision or New Quote to make changes.', 'error');
+    return;
+  }
+  // An amended customer source is never silently rewritten or orphaned by a
+  // subsequent ordinary Parse action. A truly different request must begin
+  // as a new quote, with a fresh source and review.
+  if(prior?.correctionLedger &&
+    (prior.requestText!==text || prior.customer!==(customer.trim()))) {
+    showToast('This request has recorded customer clarifications. Start a new quote before replacing the confirmed source; its original and proof remain in history.', 'error');
+    return;
+  }
   const parsed = parseRequest(text, state.catalog);
   if (parsed.length === 0) {
-    showToast('No catalog products recognized in this request. Try a demo or check the Catalog tab.', 'warning');
-    return;
+    showToast('No catalog products recognized. Request will remain blocked until reviewed.', 'warning');
   }
 
   const quote = calculateQuote(parsed, state.catalog, {
     customer: customer.trim(),
     requestText: text,
+    ...(prior?.correctionLedger ? {correctionLedger: prior.correctionLedger,
+      quoteId:prior.quoteId,createdAt:prior.createdAt}:{}),
   });
 
   store.dispatch({
-    currentQuote: quote,
+    currentQuote: quote,reviewDraft:null,proofBundle:null,
     requestText: text,
     customerName: customer.trim(),
     showAddLine: false,
@@ -999,18 +1301,33 @@ function updateLineQty(lineIdx, qty) {
     customer: cur.customer,
     requestText: cur.requestText,
     requestedCurrency: cur.requestedCurrency,
+    correctionLedger: cur.correctionLedger,
   });
-  store.dispatch({ currentQuote: newQuote });
+  store.dispatch({ currentQuote: newQuote, reviewDraft:null, proofBundle:null });
 }
 
 function confirmLineQty(lineIdx) {
-  const state = store.state;
-  const cur = state.currentQuote;
-  if (!cur || cur.approvalState === APPROVAL_STATES.APPROVED) return;
-  const target = cur.lines[lineIdx];
-  if (!target) return;
-  updateLineQty(lineIdx, target.quantity);
-  showToast(`Confirmed quantity (${target.quantity}) for ${target.productName}.`, 'success');
+  const state=store.state;
+  const cur=state.currentQuote;
+  if(!cur || cur.approvalState===APPROVAL_STATES.APPROVED)return;
+  const line=cur.lines[lineIdx];if(!line)return;
+  const entered=document.querySelector(`.qty-input[data-line="${lineIdx}"]`)?.value??'';
+  const reference=document.querySelector(`.customer-confirm-ref[data-line="${lineIdx}"]`)?.value??'';
+  try{
+    const qty=Number(entered);
+    const {newRaw,ledger}=createConfirmedQuantityRevision(cur,line.productId,qty,reference);
+    const parsed=parseRequest(newRaw,state.catalog);
+    const quote=calculateQuote(parsed,state.catalog,{
+      customer:cur.customer,requestText:newRaw,correctionLedger:ledger,
+      quoteId:cur.quoteId,createdAt:cur.createdAt,
+    });
+    // Do not merely override calculated quantity: the customer text must
+    // be amended, parsed again and independently reconciled against catalog.
+    if(!quote.lines.some(l=>l.productId===line.productId&&l.quantity===qty&&
+       !l.quantityInferred&&!l.quantityAmbiguous))throw new Error('Updated customer wording did not reparse as the confirmed quantity');
+    store.dispatch({currentQuote:quote,requestText:newRaw,reviewDraft:null,proofBundle:null,activeView:'request'});
+    showToast(`Clarification recorded for ${line.productId}; exact source updated and recalculated. Re-review before approval.`, 'success');
+  }catch(e){showToast(e.message,'error')}
 }
 
 function deleteLine(lineIdx) {
@@ -1029,8 +1346,9 @@ function deleteLine(lineIdx) {
     customer: cur.customer,
     requestText: cur.requestText,
     requestedCurrency: cur.requestedCurrency,
+    correctionLedger: cur.correctionLedger,
   });
-  store.dispatch({ currentQuote: newQuote });
+  store.dispatch({ currentQuote: newQuote, reviewDraft:null, proofBundle:null });
 }
 
 function mergeDuplicateLines() {
@@ -1059,8 +1377,9 @@ function mergeDuplicateLines() {
     customer: cur.customer,
     requestText: cur.requestText,
     requestedCurrency: cur.requestedCurrency,
+    correctionLedger: cur.correctionLedger,
   });
-  store.dispatch({ currentQuote: newQuote });
+  store.dispatch({ currentQuote: newQuote, reviewDraft:null, proofBundle:null });
   showToast('Merged duplicate product lines.', 'success');
 }
 
@@ -1076,8 +1395,9 @@ function recalcCurrentQuote() {
     customer: cur.customer,
     requestText: cur.requestText,
     requestedCurrency: cur.requestedCurrency,
+    correctionLedger: cur.correctionLedger,
   });
-  store.dispatch({ currentQuote: newQuote });
+  store.dispatch({ currentQuote: newQuote, reviewDraft:null, proofBundle:null });
 }
 
 function confirmInlineAddLine() {
@@ -1110,7 +1430,7 @@ function confirmInlineAddLine() {
     requestText: cur?.requestText ?? state.requestText ?? '',
     requestedCurrency: cur?.requestedCurrency,
   });
-  store.dispatch({ currentQuote: newQuote, showAddLine: false });
+  store.dispatch({ currentQuote: newQuote, showAddLine: false,reviewDraft:null,proofBundle:null });
 }
 
 function cloneQuoteAsRevision() {
@@ -1133,24 +1453,33 @@ function cloneQuoteAsRevision() {
     customer: cur.customer,
     requestText: cur.requestText,
     requestedCurrency: cur.requestedCurrency,
+    correctionLedger: cur.correctionLedger,
   });
 
-  store.dispatch({ currentQuote: revision, activeView: 'request' });
+  store.dispatch({ currentQuote: revision, activeView: 'request',reviewDraft:null,proofBundle:null });
   showToast(`Created editable draft revision ${revision.quoteId}. Original approved quote preserved in Audit History.`, 'info');
 }
 
-function handleApprove() {
+async function handleApprove() {
   const name = document.getElementById('approver-name')?.value?.trim();
   if (!name) {
-    showToast('Please enter your full name to approve this quotation.', 'warning');
+    showToast('Enter the human approver name.', 'warning');
     document.getElementById('approver-name')?.focus();
     return;
   }
+  const state=store.state;
+  const quote=state.currentQuote;
   try {
-    const approved = approveQuote(store.state.currentQuote, name);
-    store.saveToHistory(approved);
-    store.dispatch({ currentQuote: approved, activeView: 'preview' });
-    showToast(`Quotation ${approved.quoteId} approved & sealed by ${approved.approvedBy}.`, 'success');
+    if(!state.reviewDraft)throw new Error('Review every source text segment before approving.');
+    const review=validateReviewDraft(quote,{...state.reviewDraft,reviewer:name},state.requestText,state.customerName);
+    const {approved,evidence,externalDigest}=await approveWithFullRequestReview(quote,state.catalog,review,state.requestText);
+    // The independent digest must also be downloaded and held separately;
+    // storing both in localStorage is only a convenience, never trust anchoring.
+    if(store.state.currentQuote!==quote || store.state.catalog!==state.catalog || store.state.requestText!==state.requestText || store.state.customerName!==state.customerName || store.state.reviewDraft!==state.reviewDraft)throw new Error('Quote or catalog changed during approval; review again.');
+    const bundle={quoteId:approved.quoteId,auditHash:approved.auditHash,evidence,externalDigest};
+    store.saveToHistory(approved,bundle);
+    store.dispatch({currentQuote:approved,activeView:'preview',reviewDraft:null,proofBundle:bundle});
+    showToast(`Reviewed quotation approved with independent evidence. Download both proof files.`, 'success');
   } catch (e) {
     showToast(e.message, 'error');
   }

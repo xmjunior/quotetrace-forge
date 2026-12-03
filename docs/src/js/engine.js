@@ -5,7 +5,11 @@
  */
 
 import { add, multiply, round2 } from './decimal.js';
-import { validateLineItems, extractRequestedCurrency } from './parser.js';
+import { isUnverifiedImportProvenance } from './catalog.js';
+import { validateLineItems, extractRequestedCurrency, reconcileRequest } from './parser.js';
+import { assessApprovalCoverageRisk } from './coverage-certificate.js';
+import { assessSourceFactRisks } from './source-facts.js';
+import { validateCorrectionLedger } from './request-corrections.js';
 
 export const APPROVAL_STATES = {
   PENDING: 'PENDING',
@@ -35,6 +39,10 @@ export function computeAuditHash(quote) {
   const canonical = JSON.stringify({
     quoteId: quote.quoteId,
     customer: quote.customer ?? '',
+    requestText: quote.requestText ?? '',
+    requestedCurrency: quote.requestedCurrency ?? null,
+    ...(quote.correctionLedger ? {correctionLedger:quote.correctionLedger}:{}),
+    requestReconciliation: quote.requestReconciliation ?? [],
     currency: quote.currency,
     subtotal: quote.subtotal,
     taxTotal: quote.taxTotal,
@@ -48,6 +56,10 @@ export function computeAuditHash(quote) {
       taxRate: l.taxRate,
       currency: l.currency,
       total: l.total,
+      trace: (l.trace ?? []).map(t => ({
+        step: t.step, formula: t.formula, value: t.value,
+        source: t.source, verifiedDate: t.verifiedDate ?? null,
+      })),
     })),
   });
 
@@ -182,7 +194,8 @@ export function calculateLineItem(item, catalog) {
     taxAmount,
     total,
     trace,
-    error: null,
+    error: isUnverifiedImportProvenance(product)
+      ? 'Imported catalog price has not been independently verified against supplier evidence' : null,
   };
 }
 
@@ -196,6 +209,19 @@ export function calculateQuote(lineItems, catalog, metadata = {}) {
     : extractRequestedCurrency(metadata.requestText ?? '');
 
   const validationIssues = validateLineItems(lineItems, catalog, { requestedCurrency });
+  const requestReconciliation = reconcileRequest(metadata.requestText ?? '', lineItems, catalog);
+  for (const record of requestReconciliation) {
+    if (record.status === 'UNKNOWN') {
+      validationIssues.push({lineIndex: -1, productId: null, type: 'UNRESOLVED_REQUEST',
+        message: `Unrecognized requested item: "${record.rawText}". Resolve before approval.`});
+    } else if (record.status === 'PENDING_CONFIRMATION') {
+      validationIssues.push({lineIndex: -1, productId: record.productId, type: 'UNRESOLVED_REQUEST',
+        message: `Requested item "${record.rawText}" is missing from the quotation.`});
+    } else if (record.status === 'EXCLUDED' && lineItems.some(line => line.productId === record.productId)) {
+      validationIssues.push({lineIndex: -1, productId: record.productId, type: 'EXCLUDED_ITEM',
+        message: `An explicitly excluded item "${record.rawText}" appears on the quotation.`});
+    }
+  }
 
   const calculatedLines = lineItems.map((item) =>
     calculateLineItem(item, catalog)
@@ -257,6 +283,8 @@ export function calculateQuote(lineItems, catalog, metadata = {}) {
     customer: metadata.customer ?? '',
     requestText: metadata.requestText ?? '',
     requestedCurrency: requestedCurrency ?? null,
+    requestReconciliation,
+    ...(metadata.correctionLedger ? {correctionLedger:JSON.parse(JSON.stringify(metadata.correctionLedger))}:{}),
     lines: calculatedLines,
     subtotal: subtotalSum,
     taxTotal: taxSum,
@@ -269,9 +297,9 @@ export function calculateQuote(lineItems, catalog, metadata = {}) {
     approvedBy: null,
     approvedAt: null,
     rejectionReason: null,
-    engineVersion: '1.1.0',
+    engineVersion: '7.5-kiro-csv-lab2',
     engineNote:
-      'All prices sourced from verified catalog. Calculations use exact base-10 cent arithmetic (round half-up).',
+      'Catalog references in the demonstration are illustrative, not independent supplier verification. Exact base-10 cent arithmetic (round half-up).',
   };
 
   quote.auditHash = computeAuditHash(quote);
@@ -299,12 +327,23 @@ function findApprovalBlockers(quote) {
   if ((quote.issues ?? []).some((i) => i.severity === ISSUE_SEVERITY.ERROR)) {
     blockers.push('Blocking validation errors are present');
   }
+  if ((quote.requestReconciliation ?? []).some(r => ['UNKNOWN', 'PENDING_CONFIRMATION'].includes(r.status))) {
+    blockers.push('Unresolved original request items remain');
+  }
+  if ((quote.requestReconciliation ?? []).some(r => r.status === 'EXCLUDED' &&
+      (quote.lines ?? []).some(l => l.productId === r.productId))) {
+    blockers.push('An explicitly excluded item appears in the quotation');
+  }
   if (quote.currency === 'MIXED' || quote.grandTotal == null || !Number.isFinite(quote.grandTotal)) {
     blockers.push('Totals are invalid or currencies are mismatched');
   }
 
   const seenIds = new Set();
   const currencies = new Set();
+  let checkedSubtotal = 0;
+  let checkedTax = 0;
+  let checkedTotal = 0;
+  let canRecompute = Array.isArray(quote.lines) && quote.lines.length > 0;
   for (const line of quote.lines ?? []) {
     if (line.error) blockers.push(`Line "${line.productName ?? line.productId}" has error: ${line.error}`);
     if (!Number.isInteger(line.quantity) || line.quantity <= 0) {
@@ -319,6 +358,12 @@ function findApprovalBlockers(quote) {
     if (typeof line.total !== 'number' || !Number.isFinite(line.total)) {
       blockers.push(`Missing line total on "${line.productName ?? line.productId}"`);
     }
+    const priceTrace = (line.trace ?? []).find(t => t.step === 'Unit Price Lookup');
+    if (!priceTrace || typeof priceTrace.source !== 'string' || !priceTrace.source.trim() ||
+        typeof priceTrace.verifiedDate !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(priceTrace.verifiedDate)) {
+      blockers.push(`Missing catalog source or source date on "${line.productName ?? line.productId}"`);
+    }
     if (seenIds.has(line.productId)) {
       blockers.push(`Duplicate product "${line.productId}"`);
     }
@@ -330,6 +375,50 @@ function findApprovalBlockers(quote) {
         blockers.push(`Currency mismatch (${c} vs requested ${quote.requestedCurrency})`);
       }
     }
+
+    // Independently recompute every amount. Merely checking finite figures
+    // permits an attacker to rewrite grandTotal while preserving canApprove.
+    const priceOK = Number.isFinite(line.unitPrice) && line.unitPrice >= 0;
+    const qtyOK = Number.isInteger(line.quantity) && line.quantity > 0;
+    const taxOK = Number.isFinite(line.taxRate) && line.taxRate >= 0 && line.taxRate <= 1;
+    if (!priceOK || !qtyOK || !taxOK) {
+      canRecompute = false;
+      blockers.push(`Line arithmetic inputs invalid for ${line.productId}`);
+      continue;
+    }
+    const recalculatedSubtotal = multiply(line.unitPrice, line.quantity);
+    const recalculatedTax = multiply(recalculatedSubtotal, line.taxRate);
+    const recalculatedTotal = add(recalculatedSubtotal, recalculatedTax);
+    for (const [field, expected] of [
+      ['subtotal', recalculatedSubtotal],
+      ['taxAmount', recalculatedTax],
+      ['total', recalculatedTotal],
+    ]) {
+      if (!Number.isFinite(line[field]) || round2(line[field]) !== round2(expected)) {
+        blockers.push(`Incorrect line ${field} for ${line.productId}`);
+      }
+    }
+    checkedSubtotal = add(checkedSubtotal, recalculatedSubtotal);
+    checkedTax = add(checkedTax, recalculatedTax);
+    checkedTotal = add(checkedTotal, recalculatedTotal);
+  }
+
+  if (canRecompute) {
+    for (const [field, expected] of [
+      ['subtotal', checkedSubtotal],
+      ['taxTotal', checkedTax],
+      ['grandTotal', checkedTotal],
+    ]) {
+      if (!Number.isFinite(quote[field]) || round2(quote[field]) !== round2(expected)) {
+        blockers.push(`Incorrect quotation ${field}`);
+      }
+    }
+  }
+
+  // Detect quote or provenance changes since the quote was calculated.
+  // This is not authentication and not a cryptographic signature.
+  if (quote.auditHash && quote.auditHash !== computeAuditHash(quote)) {
+    blockers.push('Quote evidence was modified after calculation');
   }
 
   if (currencies.size > 1) {
@@ -340,9 +429,113 @@ function findApprovalBlockers(quote) {
 }
 
 /**
- * Approve a quote. Returns updated immutable quote or throws if not approvable.
+ * Mandatory approval-boundary verification (V5): this is the single low-level
+ * engine entry point. A 2-argument call MUST NEVER approve a quote.
+ *
+ * `review` is a human assertion, not proof of semantic accuracy or identity.
+ * `catalog` must be a frozen supplier snapshot; caller-controlled catalog and
+ * client-side JavaScript are NOT a server-side trusted authorization boundary.
  */
-export function approveQuote(quote, approverName) {
+const APPROVED_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'CHF', 'MXN', 'BRL', 'INR']);
+function realSourceDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + 'T00:00:00.000Z');
+  return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
+}
+function assertFullSourceReview(quote, approverName, authorization) {
+  const fail = reason => { throw new Error(`Quote ${quote?.quoteId ?? '(unknown)'} cannot be approved: ${reason}`); };
+  if (!authorization || typeof authorization !== 'object') fail('explicit full-request review and frozen catalog are required');
+  const {catalog, review, currentRequestText, currentCustomerName} = authorization;
+  if (!Array.isArray(catalog) || catalog.length === 0) fail('authoritative catalog snapshot is missing');
+  if (!quote || quote.approvalState !== APPROVAL_STATES.PENDING) fail('quote must be pending');
+  if (!quote.requestText || typeof quote.requestText !== 'string' || !quote.requestText.trim()) fail('original request is missing');
+  if (quote.requestText !== currentRequestText) fail('request changed since review');
+  try{validateCorrectionLedger(quote.requestText,quote.correctionLedger,quote.lines)}
+  catch(e){fail(e.message)}
+  if ((quote.customer ?? '') !== currentCustomerName) fail('customer changed since review');
+  if (typeof quote.auditHash !== 'string' || quote.auditHash !== computeAuditHash(quote)) fail('missing or changed quote fingerprint');
+  if (!review || review.reviewedEntireRequest !== true || review.reviewer?.trim() !== approverName.trim()) fail('named human attestation missing');
+  if (!Array.isArray(review.decisions) || !review.decisions.length) fail('no source-span decisions');
+
+  let cursor = 0;
+  const items = new Map();
+  for (const d of review.decisions) {
+    if (!d || !Number.isInteger(d.start) || !Number.isInteger(d.end) ||
+        d.start !== cursor || d.end <= d.start || d.end > quote.requestText.length ||
+        quote.requestText.slice(d.start, d.end) !== d.text) fail('source text is not fully covered');
+    if (!['INCLUDED', 'EXCLUDED', 'CONTEXT'].includes(d.status)) fail('unresolved source span');
+    if (d.status === 'INCLUDED') {
+      if (typeof d.productId !== 'string' || !Number.isSafeInteger(d.quantity) || d.quantity <= 0 ||
+          (d.reason != null && d.reason !== '')) fail('invalid included review decision');
+      if (items.has(d.productId)) fail('same product was included twice in human review');
+      items.set(d.productId, d.quantity);
+    } else {
+      if (d.productId !== null || d.quantity !== null) fail('nonbilled span links to billable product');
+      const reason = d.reason;
+      if (typeof reason !== 'string' || reason.length > 1000 || reason !== reason.trim() ||
+          (/[a-zà-ÿ0-9]{3,}/iu.test(d.text) && reason.trim().length < 5))
+        fail('nonbilled span needs explicit human reason');
+    }
+    cursor = d.end;
+  }
+  if (cursor !== quote.requestText.length) fail('unreviewed request tail');
+  if (!Array.isArray(quote.lines) || quote.lines.length !== items.size) fail('billable lines do not match reviewed items');
+  for (const line of quote.lines) {
+    if (items.get(line.productId) !== line.quantity) fail(`unreviewed quantity or SKU ${line.productId}`);
+  }
+
+  if (!APPROVED_CURRENCIES.has(quote.currency) ||
+      (quote.requestedCurrency && quote.requestedCurrency !== quote.currency)) fail('unapproved or inconsistent currency');
+
+  for (const line of quote.lines) {
+    const p = catalog.find(x => x.id === line.productId);
+    if (!p) fail(`catalog SKU ${line.productId} missing`);
+    if (!APPROVED_CURRENCIES.has(p.currency) || line.currency !== quote.currency || p.currency !== quote.currency)
+      fail(`unsupported or changed currency for ${line.productId}`);
+    if (typeof p.source !== 'string' || !p.source.trim() || !realSourceDate(p.lastVerified))
+      fail(`invalid price source/date for ${line.productId}`);
+    if (isUnverifiedImportProvenance(p)) fail(`unverified imported supplier price for ${line.productId}`);
+    const lookup = line.trace?.find(t => t.step === 'Unit Price Lookup');
+    if (!lookup || lookup.value !== line.unitPrice || lookup.source !== p.source || lookup.verifiedDate !== p.lastVerified)
+      fail(`price/provenance lookup changed for ${line.productId}`);
+  }
+
+  const sourceFactRisks = assessSourceFactRisks(quote, review, catalog);
+  if (sourceFactRisks.length) fail('source fact binding failed: '+sourceFactRisks[0]);
+
+  // Independent negative coverage certificate: human CONTEXT classification
+  // cannot silently dismiss an unrecognized commercial source clause.
+  const coverageRisks=assessApprovalCoverageRisk(quote);
+  if(coverageRisks.length) fail('source request not independently reconciled: '+coverageRisks[0]);
+
+  // Do not trust quote totals, lines, cached reconciliations, or self-recomputed
+  // client fingerprints; rebuild all visible financial facts from frozen catalog.
+  const inputs = quote.lines.map(l => ({productId:l.productId, productName:l.productName,
+    quantity:l.quantity, quantityInferred:Boolean(l.quantityInferred),
+    quantityAmbiguous:Boolean(l.quantityAmbiguous), sourceSpan:l.sourceSpan ?? null}));
+  const rebuilt = calculateQuote(inputs, catalog, {quoteId:quote.quoteId, customer:quote.customer,
+    createdAt:quote.createdAt, requestText:quote.requestText, requestedCurrency:quote.requestedCurrency,
+    correctionLedger:quote.correctionLedger});
+  if (!rebuilt.canApprove || rebuilt.errorCount) fail('recomputed quote contains blocking validation errors');
+  if (rebuilt.auditHash !== quote.auditHash || rebuilt.currency !== quote.currency ||
+      rebuilt.subtotal !== quote.subtotal || rebuilt.taxTotal !== quote.taxTotal ||
+      rebuilt.grandTotal !== quote.grandTotal || rebuilt.lines.length !== quote.lines.length)
+    fail('quote no longer matches independent catalog calculation');
+  for (let i=0;i<quote.lines.length;i++) {
+    const original=quote.lines[i], fresh=rebuilt.lines[i];
+    for (const key of ['productId','productName','quantity','unit','unitPrice','taxRate','currency','subtotal','taxAmount','total'])
+      if (original[key] !== fresh[key]) fail(`changed calculated ${key} on line ${i}`);
+    if (JSON.stringify(original.trace) !== JSON.stringify(fresh.trace)) fail(`changed price trace on line ${i}`);
+  }
+  return review;
+}
+
+/**
+ * Approve a quote. Returns an updated immutable quote or throws.
+ * Third argument requires full human review, current raw input and frozen catalog.
+ * Security limit: a local JavaScript app cannot authenticate human identity.
+ */
+export function approveQuote(quote, approverName, authorization) {
   if (quote?.approvalState === APPROVAL_STATES.APPROVED) {
     throw new Error(`Quote ${quote.quoteId} is already approved and immutable`);
   }
@@ -357,6 +550,7 @@ export function approveQuote(quote, approverName) {
   if (!approverName || typeof approverName !== 'string' || approverName.trim() === '') {
     throw new Error('Approver name is required');
   }
+  assertFullSourceReview(quote, approverName, authorization);
 
   const approved = {
     ...quote,

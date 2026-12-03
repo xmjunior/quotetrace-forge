@@ -1,3 +1,13 @@
+import {
+  parseCSV,
+  normaliseHeader,
+  ALIAS_TABLE,
+  buildMapping,
+  applyMapping,
+  validateRow,
+  validateBatch,
+  executeMerge,
+} from '../src/js/csv-importer.js';
 /**
  * Custom test runner — uses node:assert directly, no test harness.
  * Compatible with sandboxed environments where node --test may hang.
@@ -37,6 +47,18 @@ function test(name, fn) {
 function mkLine(productId, quantity) {
   const p = DEFAULT_CATALOG.find(c => c.id === productId);
   return { productId, productName: p?.name ?? productId, quantity };
+}
+
+// Test helper: explicit synthetic review, never an automated production approval.
+// All older positive approval tests now exercise the mandatory V5 boundary.
+function reviewedSingleProductQuote(productId, qty, customer = '') {
+  const text = `${qty} ${productId === 'P001' ? 'safety helmets' : 'safety boots'}`;
+  const q = calculateQuote([mkLine(productId, qty)], DEFAULT_CATALOG, {requestText:text, customer});
+  const review = {reviewer:'Sarah Johnson', reviewedEntireRequest:true, decisions:[
+    {start:0,end:text.length,text,status:'INCLUDED',productId,quantity:qty,reason:''}
+  ]};
+  return {q, authorization:{catalog:DEFAULT_CATALOG,review,
+    currentRequestText:text,currentCustomerName:customer}};
 }
 
 // ─── DECIMAL ──────────────────────────────────────────────────────────────────
@@ -276,8 +298,8 @@ test('canApprove=false with zero quantity', () => {
 });
 
 test('approveQuote sets APPROVED with approver name', () => {
-  const q = calculateQuote([mkLine('P001', 5)], DEFAULT_CATALOG);
-  const a = approveQuote(q, 'Sarah Johnson');
+  const {q,authorization} = reviewedSingleProductQuote('P001',5);
+  const a = approveQuote(q, 'Sarah Johnson',authorization);
   assert.equal(a.approvalState, APPROVAL_STATES.APPROVED);
   assert.equal(a.approvedBy, 'Sarah Johnson');
   assert.ok(a.approvedAt);
@@ -517,8 +539,8 @@ test('Adversarial: approveQuote rejects spoofed canApprove=true on invalid/ambig
 });
 
 test('Adversarial: approved quote is immutable (cannot be re-approved or rejected)', () => {
-  const q = calculateQuote([mkLine('P001', 5)], DEFAULT_CATALOG);
-  const approved = approveQuote(q, 'Sarah Johnson');
+  const {q,authorization} = reviewedSingleProductQuote('P001',5);
+  const approved = approveQuote(q, 'Sarah Johnson',authorization);
   assert.ok(approved.auditHash?.startsWith('QTF-AUDIT-'));
   assert.throws(() => approveQuote(approved, 'Other Person'), /already approved/i);
   assert.throws(() => rejectQuote(approved, 'Changed mind'), /already approved/i);
@@ -526,11 +548,8 @@ test('Adversarial: approved quote is immutable (cannot be re-approved or rejecte
 
 // PDF / Printable HTML output
 test('Adversarial: buildQuoteHTML renders verified approved document and escapes XSS', () => {
-  const q = calculateQuote([mkLine('P001', 25)], DEFAULT_CATALOG, {
-    customer: '<script>alert(1)</script>Acme',
-    requestText: '25 helmets',
-  });
-  const approved = approveQuote(q, 'Sarah Johnson');
+  const {q,authorization} = reviewedSingleProductQuote('P001',25,'<script>alert(1)</script>Acme');
+  const approved = approveQuote(q, 'Sarah Johnson',authorization);
   const html = buildQuoteHTML(approved);
   assert.ok(html.includes('APPROVED'));
   assert.ok(html.includes('Sarah Johnson'));
@@ -563,6 +582,269 @@ test('Adversarial: server resolveSafePath allows "/" (index.html) and blocks tra
   assert.equal(resolveSafePath('/../README.md').status, 403);
   assert.equal(resolveSafePath('/%2e%2e/README.md').status, 403);
   assert.equal(resolveSafePath('/%E0%A4%A').status, 400);
+});
+
+// ─── P0 REQUEST RECONCILIATION REGRESSION GATES (LAB 2, NOT KIRO) ────────────
+console.log('\n🛡 P0 Request Reconciliation');
+const verifyRequest = (text) => {
+  const lines = parseRequest(text, DEFAULT_CATALOG);
+  return calculateQuote(lines, DEFAULT_CATALOG, {requestText:text});
+};
+test('P0: unknown hydraulic pumps are visible and block approval', () => {
+  const q=verifyRequest('Please quote 10 industrial safety helmets and 20 hydraulic pumps.');
+  assert.equal(q.canApprove,false);
+  assert.ok(q.requestReconciliation.some(r=>r.status==='UNKNOWN' && /hydraulic pumps/i.test(r.rawText)));
+  assert.ok(q.issues.some(r=>r.type==='UNRESOLVED_REQUEST'));
+});
+test('P0: excluded boots remain documented but never billed', () => {
+  const q=verifyRequest('Please quote 10 industrial safety helmets and do not include 5 steel-toe safety boots.');
+  assert.ok(q.requestReconciliation.some(r=>r.status==='EXCLUDED' && r.productId==='P003'));
+  assert.ok(!q.lines.some(r=>r.productId==='P003'));
+});
+test('P0: European and dot decimal amounts cannot become whole-unit orders', () => {
+  for (const text of ['Please quote 1.5 industrial safety helmets.', 'We need 1,5 industrial safety helmets.']) {
+    const q=verifyRequest(text);
+    assert.equal(q.canApprove,false,text);
+    assert.ok(q.issues.some(i=>i.type==='AMBIGUOUS_QUANTITY'),text);
+  }
+});
+test('P0: grouped thousands are intact', () => {
+  for (const [quantity,s] of [[1000,'1,000'],[12345,'12,345']]) {
+    const q=verifyRequest(`We need ${s} industrial safety helmets.`);
+    assert.equal(q.lines.find(l=>l.productId==='P001')?.quantity,quantity);
+    assert.ok(q.lines[0].total>0);
+  }
+});
+test('P0: manual deletion of requested item prevents approval', () => {
+  const text='Please quote 10 industrial safety helmets and 5 high-visibility vests.';
+  const parsed=parseRequest(text,DEFAULT_CATALOG);
+  const withoutVest=parsed.filter(l=>l.productId!=='P002');
+  const q=calculateQuote(withoutVest,DEFAULT_CATALOG,{requestText:text});
+  assert.equal(q.canApprove,false);
+  assert.ok(q.issues.some(i=>i.type==='UNRESOLVED_REQUEST'));
+});
+test('P0: unknown-only requested goods produce an explicit blocking issue', () => {
+  const q=verifyRequest('Please quote 20 hydraulic pumps.');
+  assert.equal(q.canApprove,false);
+  assert.ok(q.requestReconciliation.some(r=>r.status==='UNKNOWN'));
+});
+test('P0: multiline known catalog item is not flagged as unknown', () => {
+  const q=verifyRequest('We need 25 safety data\nsheet binders.');
+  assert.equal(q.canApprove,true);
+  assert.ok(!q.issues.some(i=>i.type==='UNRESOLVED_REQUEST'));
+});
+test('P0: ordinary multi-product order remains approvable', () => {
+  const q=verifyRequest('We need 10 safety helmets, 5 high-visibility vests and 3 ear protection earmuffs.');
+  assert.equal(q.canApprove,true);
+  assert.equal(q.errorCount,0);
+});
+test('P0: P100 product code is not mistaken for unknown goods', () => {
+  const q=verifyRequest('We need 10 pairs of P100 filter cartridges.');
+  assert.equal(q.canApprove,true);
+  assert.equal(q.lines.find(l=>l.productId==='P007').quantity,10);
+});
+test('P0: nonnumeric written quantity for unknown item blocks approval', () => {
+  const q=verifyRequest('We need ten safety helmets and twenty hydraulic pumps.');
+  assert.equal(q.canApprove,false);
+  assert.ok(q.issues.some(i=>i.type==='UNRESOLVED_REQUEST'));
+});
+test('P0: explicitly excluded unknown goods must not be billed', () => {
+  const q=verifyRequest('Please quote 10 safety helmets and do not include 20 hydraulic pumps.');
+  assert.equal(q.canApprove,true);
+  assert.ok(!q.lines.some(l=>l.productName?.toLowerCase().includes('hydraulic')));
+});
+
+test('P0: a quotation with missing supplier source/date cannot be approved', () => {
+  const catalog = DEFAULT_CATALOG.map(p => p.id === 'P001' ? { ...p, source: '', lastVerified: '' } : p);
+  const q=calculateQuote([mkLine('P001',10)],catalog);
+  assert.equal(q.canApprove,false);
+  assert.ok(q.issues.some(i=>i.type==='UNVERIFIED_PRICE_SOURCE'));
+  assert.throws(()=>approveQuote({...q, canApprove:true, errorCount:0, issues:[]},'Synthetic reviewer'),/cannot be approved/i);
+});
+
+// ─── CSV IMPORTER ──────────────────────────────────────────────────────────────
+console.log('\n📂 CSV Catalog Importer — Adversarial & Boundary Tests');
+
+// parseCSV
+test('CSV: empty string returns empty headers/rows', () => {
+  const r = parseCSV(''); assert.deepEqual(r.headers, []); assert.deepEqual(r.rows, []);
+});
+test('CSV: header-only CSV has zero data rows', () => {
+  assert.equal(parseCSV('id,name,price\n').rows.length, 0);
+});
+test('CSV: handles \\r\\n endings', () => {
+  assert.equal(parseCSV('id,name\r\nP001,Helmet\r\nP002,Vest').rows.length, 2);
+});
+test('CSV: handles \\r endings', () => {
+  assert.equal(parseCSV('id,name\rP001,Helmet\rP002,Vest').rows.length, 2);
+});
+test('CSV: trims whitespace from fields', () => {
+  const r = parseCSV('id , name \n P001 , Helmet ');
+  assert.equal(r.headers[0], 'id'); assert.equal(r.rows[0][0], 'P001');
+});
+test('CSV: skips blank rows', () => {
+  assert.equal(parseCSV('id,name\n\nP001,Helmet\n\nP002,Vest\n').rows.length, 2);
+});
+test('CSV: RFC 4180 quoted fields with commas', () => {
+  assert.equal(parseCSV('id,name\nP001,"Helmet, Industrial"').rows[0][1], 'Helmet, Industrial');
+});
+test('CSV: RFC 4180 escaped double-quotes', () => {
+  assert.equal(parseCSV('id,name\nP001,"He said ""hello"""').rows[0][1], 'He said "hello"');
+});
+
+// normaliseHeader
+test('CSV: normaliseHeader lowercases and strips non-alphanumeric', () => {
+  assert.equal(normaliseHeader('Unit Price'), 'unitprice');
+  assert.equal(normaliseHeader('Tax-Rate'), 'taxrate');
+  assert.equal(normaliseHeader(''), '');
+});
+
+// ALIAS_TABLE
+test('CSV: ALIAS_TABLE — price → unitPrice', () => assert.equal(ALIAS_TABLE.get('price'), 'unitPrice'));
+test('CSV: ALIAS_TABLE — sku → id', () => assert.equal(ALIAS_TABLE.get('sku'), 'id'));
+test('CSV: ALIAS_TABLE — vat → taxRate', () => assert.equal(ALIAS_TABLE.get('vat'), 'taxRate'));
+test('CSV: ALIAS_TABLE — supplier → source', () => assert.equal(ALIAS_TABLE.get('supplier'), 'source'));
+test('CSV: ALIAS_TABLE — lastverified → lastVerified', () => assert.equal(ALIAS_TABLE.get('lastverified'), 'lastVerified'));
+
+// buildMapping
+test('CSV: buildMapping maps known headers', () => {
+  const m = buildMapping(['sku', 'product_name', 'unit_price', 'vat']);
+  assert.equal(m[0].canonical, 'id'); assert.equal(m[1].canonical, 'name');
+  assert.equal(m[2].canonical, 'unitPrice'); assert.equal(m[3].canonical, 'taxRate');
+});
+test('CSV: buildMapping maps unknown to (ignore)', () => {
+  assert.equal(buildMapping(['unknown_col'])[0].canonical, '(ignore)');
+});
+
+// validateRow — negative price
+test('CSV: negative unitPrice → Error status', () => {
+  const r = validateRow({ id: 'T001', name: 'P', unit: 'u', unitPrice: '-5', currency: 'USD', taxRate: '0.08' }, [], ['T001']);
+  assert.equal(r.status, 'Error');
+  assert.ok(r.errors.some(e => e.includes('negative')));
+});
+
+// validateRow — zero price
+test('CSV: zero unitPrice → Warning (not Error)', () => {
+  const r = validateRow({ id: 'T002', name: 'P', unit: 'u', unitPrice: '0', currency: 'USD', taxRate: '0.08' }, [], ['T002']);
+  assert.equal(r.status, 'Warning');
+});
+
+// validateRow — duplicate IDs within batch
+test('CSV: duplicate id in batch → Error on both rows', () => {
+  const rec = { id: 'DUP', name: 'P', unit: 'u', unitPrice: '10', currency: 'USD', taxRate: '0.08' };
+  const r = validateRow(rec, [], ['DUP', 'DUP']);
+  assert.equal(r.status, 'Error');
+  assert.ok(r.errors.some(e => e.includes('Duplicate')));
+});
+
+// validateRow — existing catalog id → Warning
+test('CSV: existing catalog id → Warning status', () => {
+  const rec = { id: 'P001', name: 'Helmet', unit: 'unit', unitPrice: '25', currency: 'USD', taxRate: '0.08' };
+  const r = validateRow(rec, DEFAULT_CATALOG, ['P001']);
+  assert.equal(r.status, 'Warning');
+});
+
+// id allowlist
+test('CSV: id with spaces/special chars → Error', () => {
+  const r = validateRow({ id: 'BAD ID!', name: 'P', unit: 'u', unitPrice: '10', currency: 'USD', taxRate: '0' }, [], ['BAD ID!']);
+  assert.equal(r.status, 'Error');
+  assert.ok(r.errors.some(e => e.includes('invalid characters')));
+});
+test('CSV: XSS in id → Error', () => {
+  const r = validateRow({ id: '<script>', name: 'P', unit: 'u', unitPrice: '10', currency: 'USD', taxRate: '0' }, [], ['<script>']);
+  assert.equal(r.status, 'Error');
+});
+
+// currency pattern
+test('CSV: currency "US" (too short) → Error', () => {
+  const r = validateRow({ id: 'C1', name: 'P', unit: 'u', unitPrice: '10', currency: 'US', taxRate: '0' }, [], ['C1']);
+  assert.equal(r.status, 'Error');
+});
+test('CSV: currency "USDD" (too long) → Error', () => {
+  const r = validateRow({ id: 'C2', name: 'P', unit: 'u', unitPrice: '10', currency: 'USDD', taxRate: '0' }, [], ['C2']);
+  assert.equal(r.status, 'Error');
+});
+
+// taxRate percent coercion
+test('CSV: taxRate=8 coerced to 0.08 (percent → fraction)', () => {
+  const r = validateRow({ id: 'TR1', name: 'P', unit: 'u', unitPrice: '10', currency: 'USD', taxRate: '8' }, [], ['TR1']);
+  assert.equal(r.product.taxRate, 0.08);
+});
+
+// Mixed currencies
+test('CSV: mixed currencies → warning on minority currency rows', () => {
+  const records = [
+    { id: 'MC1', name: 'P1', unit: 'u', unitPrice: '10', currency: 'USD', taxRate: '0.08' },
+    { id: 'MC2', name: 'P2', unit: 'u', unitPrice: '10', currency: 'USD', taxRate: '0.08' },
+    { id: 'MC3', name: 'P3', unit: 'u', unitPrice: '10', currency: 'EUR', taxRate: '0.08' },
+  ];
+  const v = validateBatch(records, []);
+  assert.ok(v[2].warnings.some(w => w.includes('Mixed')));
+  assert.equal(v[2].status, 'Warning');
+  assert.ok(!v[0].warnings.some(w => w.includes('Mixed')));
+});
+
+// Header alias recognition (SKU, VAT, unit_price)
+test('CSV: header alias SKU → id', () => { assert.equal(buildMapping(['SKU'])[0].canonical, 'id'); });
+test('CSV: header alias VAT → taxRate', () => { assert.equal(buildMapping(['VAT'])[0].canonical, 'taxRate'); });
+test('CSV: header alias unit_price → unitPrice', () => { assert.equal(buildMapping(['unit_price'])[0].canonical, 'unitPrice'); });
+test('CSV: header alias product_name → name', () => { assert.equal(buildMapping(['product_name'])[0].canonical, 'name'); });
+
+// executeMerge — merge-without-clobbering
+test('CSV: merge appends new products, keeps existing untouched', () => {
+  const existing = DEFAULT_CATALOG.slice(0, 3);
+  const batch = [{ id: 'ZTEST', name: 'Z Item', unit: 'unit', unitPrice: 5, currency: 'USD', taxRate: 0, source: '', lastVerified: '' }];
+  const merged = executeMerge(batch, existing, 'test.csv');
+  assert.equal(merged.length, 4);
+  assert.equal(merged.find(p => p.id === 'P001').unitPrice, DEFAULT_CATALOG[0].unitPrice);
+});
+
+// Source Tag
+test('CSV: Source Tag contains filename and import date', () => {
+  const batch = [{ id: 'ST1', name: 'P', unit: 'u', unitPrice: 10, currency: 'USD', taxRate: 0, source: '', lastVerified: '' }];
+  const m = executeMerge(batch, [], 'suppliers-q4.csv');
+  const today = new Date().toISOString().slice(0, 10);
+  assert.ok(m[0].source.includes('Imported from suppliers-q4.csv'));
+  assert.ok(m[0].source.includes(today));
+});
+
+// lastVerified fallback
+test('CSV: import date does not verify price', () => {
+  const today = new Date().toISOString().slice(0, 10);
+  const batch = [{ id: 'LV1', name: 'P', unit: 'u', unitPrice: 10, currency: 'USD', taxRate: 0, source: '', lastVerified: '' }];
+  const p=executeMerge(batch, [], 'test.csv')[0]; assert.equal(p.lastVerified,''); assert.equal(p.importedAt,today); assert.equal(p.provenanceStatus,'IMPORTED_UNVERIFIED');
+});
+
+// DEFAULT_CATALOG immutability
+test('CSV: DEFAULT_CATALOG is unmodified after merge operations', () => {
+  const originalLen = DEFAULT_CATALOG.length;
+  const originalFirst = DEFAULT_CATALOG[0].unitPrice;
+  const batch = [
+    { id: 'P001', name: 'Hacked', unit: 'u', unitPrice: 999, currency: 'USD', taxRate: 0, source: '', lastVerified: '' },
+    { id: 'ZZZZ', name: 'New', unit: 'u', unitPrice: 1, currency: 'USD', taxRate: 0, source: '', lastVerified: '' },
+  ];
+  executeMerge(batch, DEFAULT_CATALOG, 'hack.csv');
+  assert.equal(DEFAULT_CATALOG.length, originalLen);
+  assert.equal(DEFAULT_CATALOG[0].unitPrice, originalFirst);
+});
+
+// toCents/fromCents round-trip
+test('CSV: toCents/fromCents round-trip 10.99', () => { assert.equal(fromCents(toCents(10.99)), 10.99); });
+test('CSV: toCents/fromCents round-trip 0.01', () => { assert.equal(fromCents(toCents(0.01)), 0.01); });
+test('CSV: toCents/fromCents round-trip 1234.56', () => { assert.equal(fromCents(toCents(1234.56)), 1234.56); });
+
+// Full pipeline
+test('CSV: full pipeline — valid CSV → mapping → validation → merge', () => {
+  const csvText = 'sku,product_name,price,currency,vat,unit\nNEW-A,Test Widget,25.00,USD,0.08,each\nNEW-B,Another Widget,15.50,USD,0.05,box';
+  const { headers, rows } = parseCSV(csvText);
+  const mapping = buildMapping(headers);
+  const records = applyMapping(rows, mapping);
+  const validated = validateBatch(records, DEFAULT_CATALOG);
+  assert.equal(validated.length, 2);
+  assert.equal(validated[0].status, 'Valid');
+  const merged = executeMerge(validated.map(r => r.product), DEFAULT_CATALOG, 'full.csv');
+  assert.equal(merged.length, DEFAULT_CATALOG.length + 2);
+  assert.ok(merged.find(p => p.id === 'NEW-A'));
 });
 
 // ─── SUMMARY ──────────────────────────────────────────────────────────────────

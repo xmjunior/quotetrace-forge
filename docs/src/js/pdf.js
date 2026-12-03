@@ -166,6 +166,12 @@ export function buildQuoteHTML(quote) {
   ${quote.requestedCurrency ? `<div style="font-size:12px;color:#475569;"><strong>Requested Currency:</strong> ${escHtml(quote.requestedCurrency)}</div>` : ''}
   ${quote.requestText ? `<div style="margin-top:8px;padding:10px 12px;background:#f8fafc;border-radius:6px;border-left:3px solid #4f46e5;font-style:italic;color:#475569;white-space:pre-line;">"${escHtml(quote.requestText)}"</div>` : ''}
 
+  ${quote.correctionLedger ? `<div style="padding:10px 12px;margin-top:10px;background:#fff7ed;border-left:3px solid #d97706;font-size:11px;">
+    <strong>Customer quantity clarification recorded — operator-attested, not independently authenticated.</strong>
+    <div style="white-space:pre-wrap;overflow-wrap:anywhere;">Original wording: ${escHtml(quote.correctionLedger.originalRaw)}</div>
+    ${quote.correctionLedger.corrections.map(c=>`<div>SKU ${escHtml(c.productId)}: ${escHtml(c.oldText.trim())} → ${c.quantity} · reference ${escHtml(c.reference)}</div>`).join('')}
+  </div>`:''}
+
   <h2>Line Items</h2>
   <table>
     <thead>

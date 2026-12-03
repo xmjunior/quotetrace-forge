@@ -16,7 +16,10 @@ function createDefaultState() {
   return {
     catalog: cloneCatalog(DEFAULT_CATALOG),
     quotes: [],
+    historyProofs: {},
     currentQuote: null,
+    reviewDraft: null,
+    proofBundle: null,
     requestText: '',
     customerName: '',
     activeView: 'request', // 'request' | 'catalog' | 'review' | 'preview'
@@ -86,11 +89,25 @@ class Store {
   }
 
   /** Save or update a quote in the audit history list. */
-  saveToHistory(quote) {
+  saveToHistory(quote,proofBundle=this._state.proofBundle) {
     if (!quote || !quote.quoteId) return;
-    const existing = (this._state.quotes ?? []).filter((q) => q.quoteId !== quote.quoteId);
-    const updated = [JSON.parse(JSON.stringify(quote)), ...existing].slice(0, MAX_HISTORY);
-    this._state = { ...this._state, quotes: updated };
+    const prior=(this._state.quotes??[]).find(q=>q.quoteId===quote.quoteId);
+    const priorProof=this._state.historyProofs?.[quote.quoteId];
+    const eligible=quote.approvalState==='APPROVED' && proofBundle?.quoteId===quote.quoteId &&
+      proofBundle?.auditHash===quote.auditHash && typeof proofBundle?.evidence==='string';
+    const retainedTrusted=prior?.approvalState==='APPROVED' && priorProof?.quoteId===prior.quoteId &&
+      priorProof?.auditHash===prior.auditHash && typeof priorProof?.evidence==='string';
+    // Approved records with a proof are immutable history. An ordinary input
+    // edit/new-quote button must not destroy or silently replace their proof.
+    const historic=(retainedTrusted && !eligible) ? prior : quote;
+    const existing=(this._state.quotes??[]).filter(q=>q.quoteId!==quote.quoteId);
+    const updated=[JSON.parse(JSON.stringify(historic)), ...existing].slice(0,MAX_HISTORY);
+    const proofById={...(this._state.historyProofs??{})};
+    if(eligible)proofById[quote.quoteId]=JSON.parse(JSON.stringify(proofBundle));
+    else if(!retainedTrusted)delete proofById[quote.quoteId];
+    const retained=new Set(updated.map(q=>q.quoteId));
+    for(const id of Object.keys(proofById))if(!retained.has(id))delete proofById[id];
+    this._state={...this._state,quotes:updated,historyProofs:proofById};
     this._save();
   }
 

@@ -126,8 +126,19 @@ export function findProduct(catalog, query) {
   ) ?? null;
 }
 
+/** Import metadata is NOT a supplier-price verification record.
+ * This flag is deliberately independent of a caller-supplied lastVerified date:
+ * importing a CSV today cannot certify the price today.
+ */
+export function isUnverifiedImportProvenance(product) {
+  const source = typeof product?.source === 'string' ? product.source.trim() : '';
+  const status = typeof product?.provenanceStatus === 'string' ? product.provenanceStatus.trim() : '';
+  return /^(?:Imported from|CSV import)(?:\s|$)/i.test(source) ||
+    /^(?:IMPORTED_UNVERIFIED|UNVERIFIED_IMPORTED)$/i.test(status);
+}
+
 /** Validate a catalog entry. Returns array of error strings. */
-export function validateProduct(product) {
+export function validateCatalogFields(product) {
   const errors = [];
   if (!product.id || product.id.trim() === '') errors.push('Missing product ID');
   if (!product.name || product.name.trim() === '') errors.push('Missing product name');
@@ -143,5 +154,16 @@ export function validateProduct(product) {
     errors.push('Tax rate must be between 0 and 1');
   if (typeof product.currency !== 'string' || !/^[A-Z]{3}$/i.test(product.currency.trim()))
     errors.push('Invalid currency: must be a 3-letter ISO code');
+  return errors;
+}
+
+export function validateProduct(product) {
+  const errors = validateCatalogFields(product);
+  if (typeof product.source !== 'string' || !product.source.trim())
+    errors.push('Missing catalog price source: unverified price cannot be approved as verified');
+  if (isUnverifiedImportProvenance(product))
+    errors.push('CSV import metadata is not verified supplier-price evidence');
+  if (typeof product.lastVerified !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(product.lastVerified))
+    errors.push('Missing or invalid catalog source verification date');
   return errors;
 }

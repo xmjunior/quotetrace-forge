@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict';
+import {parseCSV,buildMapping,applyMapping,validateRow,validateBatch,executeMerge} from '../quotetrace-forge/src/js/csv-importer.js';
+import {DEFAULT_CATALOG,validateProduct,isUnverifiedImportProvenance} from '../quotetrace-forge/src/js/catalog.js';
+import {parseRequest} from '../quotetrace-forge/src/js/parser.js';
+import {calculateQuote,approveQuote} from '../quotetrace-forge/src/js/engine.js';
+import {buildReviewDraft,validateReviewDraft} from '../quotetrace-forge/src/js/review-gate.js';
+import {approveWithFullRequestReview} from '../quotetrace-forge/src/js/strict-approval.js';
+import {verifyEvidence} from './verify-evidence.mjs';
+let n=0;function check(name,f){f();console.log('PASS '+name);n++;}
+const row={id:'P001',name:DEFAULT_CATALOG[0].name,unit:'unit',unitPrice:'24.99',currency:'USD',taxRate:'8',source:'Supplier claim',lastVerified:'2026-12-02'};
+check('quoted multiline parsed as one row',()=>assert.deepEqual(parseCSV('id,name\r\nP1,"A\nB"').rows,[['P1','A\nB']]));
+for(const v of ['id,name\nP1,"open','id,name\nP1,A,Extra','id,name\nP1','id,name\nP1,"A"z'])check('reject malformed row '+JSON.stringify(v),()=>assert.throws(()=>parseCSV(v)));
+check('duplicate mapped fields rejected',()=>assert.throws(()=>applyMapping([['A','B']],buildMapping(['sku','id']))));
+for(const unitPrice of ['1,000','10oops','1e2','0.009','100000000000000000000','NaN',''])check('reject ambiguous price '+unitPrice,()=>assert.equal(validateRow({...row,unitPrice},[],['P001']).status,'Error'));
+for(const taxRate of ['8junk','','NaN','101'])check('reject malformed tax '+taxRate,()=>assert.equal(validateRow({...row,taxRate},[],['P001']).status,'Error'));
+check('case insensitive batch duplicate blocked',()=>assert.equal(validateBatch([row,{...row,id:'p001'}],[]).filter(x=>x.status==='Error').length,2));
+check('case collision with existing catalog blocked',()=>assert.equal(validateRow({...row,id:'p001'},DEFAULT_CATALOG,['p001']).status,'Error'));
+const incoming=validateRow(row,DEFAULT_CATALOG,['P001']).product;
+const merged=executeMerge([incoming],DEFAULT_CATALOG,'actual.csv');
+check('merge does not certify claimed source/date',()=>{assert.equal(merged[0].lastVerified,'');assert.equal(merged[0].claimedLastVerified,'2026-12-02');assert.equal(merged[0].provenanceStatus,'IMPORTED_UNVERIFIED');assert(isUnverifiedImportProvenance(merged[0]));assert(validateProduct(merged[0]).length);});
+check('invalid direct merge atomic',()=>{const snap=JSON.stringify(DEFAULT_CATALOG);assert.throws(()=>executeMerge([incoming,{...incoming,id:'P001'}],DEFAULT_CATALOG,'dup.csv'));assert.equal(JSON.stringify(DEFAULT_CATALOG),snap);});
+const raw='Please quote 8 safety helmets.';const customer='Synthetic Customer';
+function setup(cat){const q=calculateQuote(parseRequest(raw,cat),cat,{requestText:raw,customer});const d=buildReviewDraft(q);d.reviewer='QA';d.reviewedEntireRequest=true;d.decisions=d.decisions.map(x=>x.suggestedProduct?{...x,status:'INCLUDED',productId:'P001',quantity:8,reason:''}:{...x,status:'CONTEXT',productId:null,quantity:null,reason:'Explicit nonbillable context'});return [q,d];}
+check('imported quote fails engine gate despite fake supplier claim',()=>{let [q,d]=setup(merged);assert.equal(q.canApprove,false);assert.throws(()=>approveQuote(q,'QA',{catalog:merged,review:validateReviewDraft(q,d,raw,customer),currentRequestText:raw,currentCustomerName:customer}));});
+const [original,d]=setup(DEFAULT_CATALOG);const valid=validateReviewDraft(original,d,raw,customer);const approved=await approveWithFullRequestReview(original,DEFAULT_CATALOG,valid,raw);assert(verifyEvidence(approved.evidence,approved.externalDigest.trim()).ok);console.log('PASS unaffected original approved evidence');n++;
+await assert.rejects(()=>approveWithFullRequestReview(original,merged,valid,raw));console.log('PASS stale cached quote cannot approve after import');n++;
+// Run the actual UI handlers against a simulated DOM and FileReader; this is not browser E2E.
+const nodes=new Map();let picker;const node=id=>({id,style:{},innerHTML:'',textContent:'',value:'',checked:false,isConnected:true,dataset:{},handlers:{},addEventListener(k,f){this.handlers[k]=f},appendChild(){},remove(){},click(){},querySelectorAll(){return []},classList:{add(){},remove(){}},setAttribute(){}});
+for(const id of ['main-content','nav-steps','toast-root','app-shell','loading-screen','btn-import-csv','csv-importer-root','csv-mapping-error','csv-confirm-mapping','csv-confirm-import','csv-cancel-preview','csv-cancel-mapping','csv-cancel-preview2'])nodes.set(id,node(id));
+const mem=new Map();globalThis.localStorage={getItem:k=>mem.get(k)??null,setItem:(k,v)=>mem.set(k,v)};globalThis.document={getElementById:id=>nodes.get(id)??null,querySelectorAll:()=>[],createElement:tag=>{const el=node(tag);if(tag==='input')picker=el;return el},body:{appendChild(){}}};globalThis.window={scrollTo(){}};globalThis.FileReader=class{readAsText(f){this.onload({target:{result:f.text}})}};
+await import('../quotetrace-forge/src/js/app.js');const {store}=await import('../quotetrace-forge/src/js/store.js');
+const bundle={quoteId:approved.approved.quoteId,auditHash:approved.approved.auditHash,evidence:approved.evidence,externalDigest:approved.externalDigest};store.saveToHistory(approved.approved,bundle);
+store.dispatch({activeView:'catalog',currentQuote:original,requestText:raw,customerName:customer,reviewDraft:d,proofBundle:null});
+const csv='sku,product_name,price,currency,vat,unit,supplier,lastverified\nP001,Industrial Safety Helmet,24.99,USD,8,unit,Untrusted claim,2026-12-02';
+const open=txt=>{nodes.get('btn-import-csv').handlers.click();picker.files=[{name:'supplier.csv',size:txt.length,text:txt}];picker.handlers.change();};
+const catalogHTML=()=>nodes.get('csv-importer-root').innerHTML;
+check('actual catalog shows import action',()=>assert.match(nodes.get('main-content').innerHTML,/btn-import-csv/));
+open(csv);check('mapping step visible',()=>assert.match(catalogHTML(),/Column Mapping/));nodes.get('csv-confirm-mapping').handlers.click();check('preview explicitly unverified',()=>assert.match(catalogHTML(),/UNVERIFIED/));
+const old=JSON.stringify(store.state.catalog);nodes.get('csv-cancel-preview').handlers.click();check('cancel leaves catalog unchanged',()=>assert.equal(JSON.stringify(store.state.catalog),old));
+open(csv);nodes.get('csv-confirm-mapping').handlers.click();nodes.get('csv-confirm-import').handlers.click();check('confirm updates catalog and recalculates draft atomically',()=>{assert.equal(store.state.catalog[0].provenanceStatus,'IMPORTED_UNVERIFIED');assert.equal(store.state.currentQuote.canApprove,false);assert.equal(store.state.reviewDraft,null);});
+check('approved history and proof remain byte-identical',()=>{assert.deepEqual(store.state.quotes[0],approved.approved);assert.deepEqual(store.state.historyProofs[approved.approved.quoteId],bundle)});
+store.dispatch({currentQuote:approved.approved,proofBundle:bundle});open(csv);nodes.get('csv-confirm-mapping').handlers.click();nodes.get('csv-confirm-import').handlers.click();check('current approved quote immutable on import',()=>{assert.deepEqual(store.state.currentQuote,approved.approved);assert.deepEqual(store.state.proofBundle,bundle)});
+open(csv);nodes.get('csv-confirm-mapping').handlers.click();store.dispatch({catalog:structuredClone(DEFAULT_CATALOG)});nodes.get('csv-confirm-import').handlers.click();check('stale preview cannot overwrite intervening catalog',()=>assert.deepEqual(store.state.catalog,DEFAULT_CATALOG));
+open(csv.replace('24.99','12oops'));nodes.get('csv-confirm-mapping').handlers.click();check('invalid numeric input blocks preview confirmation',()=>assert.match(catalogHTML(),/id="csv-confirm-import"[^>]+disabled/));
+console.log(`${n}/${n} targeted integration checks PASS (includes simulated DOM, no real browser)`);process.exit(0);

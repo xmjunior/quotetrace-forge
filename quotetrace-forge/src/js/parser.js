@@ -341,6 +341,28 @@ function findProductMentions(requestText, catalog) {
 /**
  * Isolate the clause immediately preceding a product mention.
  */
+/** Protect decimal dots and thousands commas from clause delimiters. */
+function protectNumericPunctuation(text) {
+  return text.replace(/(?<=\d)\.(?=\d)/g, '\uE010').replace(/(?<=\d),(?=\d)/g, '\uE011');
+}
+function restoreNumericPunctuation(text) {
+  return text.replace(/\uE010/g, '.').replace(/\uE011/g, ',');
+}
+
+/** Negative buying instructions are exclusions, not items to invoice. */
+function isExplicitExclusion(leftClause) {
+  return /\b(?:do\s+not\s+(?:include|add|quote|order|supply|bill)|don'?t\s+(?:include|add|quote|order|supply|bill)|exclude(?:d|s|ing)?|without|but\s+not)\b/i.test(leftClause)
+    || /(?:^|\s)no\s+(?:-?\d[\d,]*)?\s*$/i.test(leftClause);
+}
+
+/** Decimal counts are not silently rounded to whole product units. */
+function unsafeNumericQuantity(cleaned) {
+  const decimal = cleaned.match(/(?:^|[^\w])(-?\d+\.\d+)(?!\w)/);
+  if (decimal) return decimal[1];
+  const europeanDecimal = cleaned.match(/(?:^|[^\w])(-?\d{1,3},\d{1,2})(?!\d)/);
+  return europeanDecimal?.[1] ?? null;
+}
+
 function isolateLeftClause(rawBefore) {
   // Cut at blank lines or explicit bullet starts
   let seg = rawBefore.split(/\r?\n\s*\r?\n|\r?\n\s*[-*•]\s*/).pop() ?? rawBefore;
@@ -349,7 +371,8 @@ function isolateLeftClause(rawBefore) {
   seg = seg.replace(/[\r\n\t]+/g, ' ').replace(/  +/g, ' ');
 
   // Cut at sentence/clause delimiters and item connectors
-  seg = seg.split(/[.!?;,]+|\b(?:and|with|plus|also)\b/i).pop() ?? seg;
+  seg = protectNumericPunctuation(seg).split(/[.!?;,]+|\b(?:and|with|plus|also)\b/i).pop() ?? seg;
+  seg = restoreNumericPunctuation(seg);
 
   // Cut after request-intro phrases so headcounts earlier in the sentence don't leak
   const introSplit = seg.split(
@@ -364,8 +387,8 @@ function isolateLeftClause(rawBefore) {
  * Isolate the short clause immediately following a product mention (before next item/clause).
  */
 function isolateRightClause(rawAfter) {
-  let seg = rawAfter.split(/\r?\n|[.!?;,]+|\b(?:and|with|plus|also)\b/i)[0] ?? '';
-  return seg.replace(/\s+/g, ' ').trim();
+  let seg = protectNumericPunctuation(rawAfter).split(/\r?\n|[.!?;,]+|\b(?:and|with|plus|also)\b/i)[0] ?? '';
+  return restoreNumericPunctuation(seg).replace(/\s+/g, ' ').trim();
 }
 
 function detectAmbiguity(clause) {
@@ -384,6 +407,8 @@ function extractQuantityFromLeft(leftClause) {
   // First check explicit ambiguity (e.g., "some", "a few", "10-15", "about 10")
   const ambiguous = detectAmbiguity(leftClause);
   const cleaned = stripNonQuantityTokens(leftClause).replace(/\s+/g, ' ').trim();
+  const unsafeNumber = unsafeNumericQuantity(cleaned);
+  if (unsafeNumber) return { quantity: null, ambiguousPhrase: unsafeNumber };
 
   // Check if ambiguity is a range or approximation — always treat as ambiguous even though digits exist
   if (ambiguous && /\d/.test(ambiguous)) {
@@ -447,6 +472,8 @@ function extractQuantityFromRight(rightClause) {
   // Strip pack/spec parentheticals first so "(50 person)", "(Class 3)", "(box of 100)", "(NRR 25)" are ignored
   const cleaned = stripNonQuantityTokens(rightClause).replace(/\s+/g, ' ').trim();
   if (!cleaned) return { quantity: null, ambiguousPhrase: null };
+  const unsafeNumber = unsafeNumericQuantity(cleaned);
+  if (unsafeNumber) return { quantity: null, ambiguousPhrase: unsafeNumber };
 
   const ambiguous = detectAmbiguity(cleaned);
   if (ambiguous && /\d/.test(ambiguous)) {
@@ -532,6 +559,9 @@ export function parseRequest(requestText, catalog) {
     const leftClause = isolateLeftClause(rawBefore);
     const rightClause = isolateRightClause(rawAfter);
 
+    // Never include a specifically excluded product in the billable lines.
+    if (isExplicitExclusion(leftClause)) continue;
+
     const leftRes = extractQuantityFromLeft(leftClause);
     let qty = leftRes.quantity;
     let ambiguousPhrase = leftRes.ambiguousPhrase;
@@ -557,6 +587,7 @@ export function parseRequest(requestText, catalog) {
 
     results.push({
       rawText: m.rawText,
+      sourceSpan: { start: m.start, end: m.end },
       productId: m.productId,
       productName: m.product.name,
       quantity: finalQty,
@@ -568,6 +599,70 @@ export function parseRequest(requestText, catalog) {
   }
 
   return results;
+}
+
+/**
+ * Conservative request-to-quote reconciliation. This is NOT a general NLP
+ * guarantee: clauses that cannot be confidently interpreted block approval.
+ * Every output includes the request phrase and an explicit classification.
+ */
+export function reconcileRequest(requestText, lineItems, catalog) {
+  if (!requestText || typeof requestText !== 'string') return [];
+  const mentions = findProductMentions(requestText, catalog);
+  const records = [];
+  for (let i = 0; i < mentions.length; i++) {
+    const mention = mentions[i];
+    const prevEnd = i ? mentions[i - 1].end : 0;
+    const left = isolateLeftClause(requestText.slice(Math.max(prevEnd, mention.start - 120), mention.start));
+    const excluded = isExplicitExclusion(left);
+    const corresponding = lineItems.find(line =>
+      line.productId === mention.productId &&
+      (line.sourceSpan?.start === mention.start || !line.sourceSpan));
+    records.push({
+      productId: mention.productId,
+      rawText: mention.rawText,
+      sourceSpan: { start: mention.start, end: mention.end },
+      status: excluded ? 'EXCLUDED' : !corresponding ? 'PENDING_CONFIRMATION'
+        : corresponding.quantityAmbiguous || corresponding.quantityInferred ? 'AMBIGUOUS'
+        : 'RECOGNIZED_INCLUDED',
+      explanation: excluded ? 'Customer explicitly excluded this item'
+        : !corresponding ? 'Mention in original request has no quoted line'
+        : corresponding.quantityAmbiguous || corresponding.quantityInferred
+        ? 'Quantity requires confirmation' : 'Matched to quotation line',
+    });
+  }
+
+  // Only inspect ordering phrases; delivery addresses, headcounts and email
+  // signatures must never be mistaken for requested products.
+  const safe = protectNumericPunctuation(requestText);
+  const blocks = safe.split(/\r?\n\s*\r?\n|(?<=[.!?])\s+/);
+  const intent = /\b(?:please\s+quote(?:\s+for)?|we\s+(?:need|want|require)|(?:need|want|require|order|send\s+us|quote\s+for))\b/i;
+  for (const block of blocks) {
+    const match = block.match(intent);
+    if (!match) continue;
+    const requested = block.slice((match.index ?? 0) + match[0].length);
+    // Single newlines often wrap a product name ("safety data\nsheet binders").
+    // Only blank lines mark separate blocks; don't invent an unknown SKU on a wrap.
+    const clauses = requested.replace(/\r?\n/g, ' ').split(/\s*[,;]+\s*|\b(?:and|plus|also)\b/gi);
+    for (const raw of clauses) {
+      const clause = restoreNumericPunctuation(raw).trim().replace(/\s+/g, ' ');
+      if (!clause) continue;
+      if (findProductMentions(clause, catalog).length) continue;
+      if (isExplicitExclusion(clause) || /\b(?:do\s+not\s+include|exclude|without)\b/i.test(clause)) continue;
+      // A clause with a count (or vague quantifier) and substantive words is
+      // an unresolved requested item. Avoid currency-only / context phrases.
+      const candidate = /(?:^|\s)(?:-?\d[\d,.]*|some|several|few|many|a\s+few|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|fifty|hundred)\s+(?:(?:pairs?|boxes?|packs?|units?|sets?|pieces?|of|x)\s+){0,3}[a-z][a-z-]*(?:\s+[a-z][a-z-]*)*/i.test(clause);
+      if (candidate && !/\b(?:workers?|staff|people|employees|site|days?|weeks?|hours?|delivery|address|in\s+(?:USD|EUR|GBP|BRL))\b/i.test(clause)) {
+        records.push({
+          productId: null,
+          rawText: clause,
+          status: 'UNKNOWN',
+          explanation: 'Unrecognized requested item; human disposition is required before approval',
+        });
+      }
+    }
+  }
+  return records;
 }
 
 /**
@@ -619,6 +714,19 @@ export function validateLineItems(lineItems, catalog, options = {}) {
           productId: item.productId,
           type: 'INVALID_TAX_RATE',
           message: `Product "${product.name}" has an invalid tax rate`,
+        });
+      }
+
+      // Supplier/provenance metadata must be present before a line can be
+      // considered source-backed. Nonempty demo labels are NOT independent verification.
+      if (typeof product.source !== 'string' || !product.source.trim() ||
+          typeof product.lastVerified !== 'string' ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(product.lastVerified)) {
+        issues.push({
+          lineIndex: i,
+          productId: item.productId,
+          type: 'UNVERIFIED_PRICE_SOURCE',
+          message: `Product "${product.name}" lacks a documented price source or source date`,
         });
       }
 

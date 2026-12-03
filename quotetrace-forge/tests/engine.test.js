@@ -151,8 +151,14 @@ describe('Engine – calculateQuote', () => {
 describe('Engine – approveQuote', () => {
 
   it('approves a valid quote', () => {
-    const quote = calculateQuote([mkLine('P001', 5)], DEFAULT_CATALOG);
-    const approved = approveQuote(quote, 'Sarah Johnson');
+    const raw='5 safety helmets';
+    const quote = calculateQuote([mkLine('P001', 5)], DEFAULT_CATALOG,{requestText:raw});
+    const review={reviewer:'Sarah Johnson',reviewedEntireRequest:true,decisions:[
+      {start:0,end:raw.length,text:raw,status:'INCLUDED',productId:'P001',quantity:5,reason:''}
+    ]};
+    const approved = approveQuote(quote, 'Sarah Johnson',{
+      catalog:DEFAULT_CATALOG,review,currentRequestText:raw,currentCustomerName:''
+    });
     assert.equal(approved.approvalState, APPROVAL_STATES.APPROVED);
     assert.equal(approved.approvedBy, 'Sarah Johnson');
     assert.ok(approved.approvedAt);

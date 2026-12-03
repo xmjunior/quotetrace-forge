@@ -1,0 +1,7 @@
+id,name,unit,unitPrice,currency,taxRate,category,source,lastVerified
+P@01,Bad ID And Comma Price,unit,"12,50",US,150,Safety,Vendor A,2026-12-01
+P102,Negative Price And Bad Tax,unit,-10.00,USD,abc,Safety,Vendor A,2026-12-01
+P103,Three Decimal Price,unit,10.999,USD,8,Safety,Vendor A,2026-12-01
+p001,Case Conflict Existing ID,unit,25.00,USD,8,Safety,Vendor A,2026-12-01
+P200,Duplicate Batch Item One,unit,15.00,USD,8,Safety,Vendor A,2026-12-01
+p200,Duplicate Batch Item Two,unit,16.00,USD,8,Safety,Vendor A,2026-12-01

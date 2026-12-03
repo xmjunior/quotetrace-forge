@@ -74,6 +74,7 @@ input, textarea, select {
 .app-shell {
   display: grid;
   grid-template-rows: auto 1fr auto;
+  grid-template-columns: minmax(0, 1fr);
   min-height: 100vh;
 }
 
@@ -254,7 +255,7 @@ input.error, textarea.error { border-color: var(--danger); }
 textarea { resize: vertical; min-height: 110px; }
 
 /* ---------- Tables ---------- */
-.table-wrap { overflow-x: auto; }
+.table-wrap { max-width: 100%; min-width: 0; overflow-x: auto; }
 
 table.data-table {
   width: 100%;
@@ -398,6 +399,7 @@ table.data-table tr.has-ambiguous td:first-child { box-shadow: inset 3px 0 0 var
   align-items: center;
   gap: 20px;
 }
+.demo-banner > :nth-child(2) { min-width: 0; flex: 1 1 auto; overflow-wrap: anywhere; }
 .demo-banner-icon { font-size: 2.5rem; flex-shrink: 0; }
 .demo-banner h2 { font-size: 1.1rem; color: var(--accent); margin-bottom: 6px; }
 .demo-banner p  { font-size: .88rem; color: rgba(255,255,255,.75); margin: 0; }
@@ -458,8 +460,9 @@ table.data-table tr.has-ambiguous td:first-child { box-shadow: inset 3px 0 0 var
 .conf-low    { color: var(--danger); }
 
 /* ---------- Sections grid ---------- */
-.two-col { display: grid; grid-template-columns: 1fr 380px; gap: 24px; align-items: start; }
-@media (max-width: 1000px) { .two-col { grid-template-columns: 1fr; } }
+.two-col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 380px); gap: 24px; align-items: start; }
+.two-col > * { min-width: 0; }
+@media (max-width: 1000px) { .two-col { grid-template-columns: minmax(0, 1fr); } }
 
 /* ---------- Empty state ---------- */
 .empty-state {
@@ -631,7 +634,8 @@ table.data-table tr.has-ambiguous td:first-child { box-shadow: inset 3px 0 0 var
 @media (max-width: 760px) {
   .inline-add-box { grid-template-columns: 1fr; }
   .demo-banner { flex-direction: column; align-items: flex-start; }
-  .demo-actions { margin-left: 0; flex-direction: row; flex-wrap: wrap; }
+  .demo-actions { margin-left: 0; flex-direction: row; flex-wrap: wrap; max-width: 100%; }
+  .demo-actions .btn { white-space: normal; }
 }
 
 .confirm-qty-btn {
@@ -695,3 +699,5 @@ table.data-table tr.has-ambiguous td:first-child { box-shadow: inset 3px 0 0 var
   border-color: var(--brand-600);
   background: #fff;
 }
+
+#csv-importer-root { scroll-margin-top: 76px; }
